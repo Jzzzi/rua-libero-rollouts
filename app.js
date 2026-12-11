@@ -16,8 +16,6 @@ const historyModes = { retained: "保留历史 · retained", "last-turn": "仅�
 
 let runs = [];
 let defaultRunID = null;
-let defaultProbe = null;
-let prefetched = null;
 let indexReady = false;
 let activeRun = null;
 let trace = null;
@@ -277,34 +275,6 @@ function renderRunList() {
   }
 }
 
-// Older indexes omit tool names. Prefer a trace with an actual Bash call, keeping manifest order as the fallback.
-async function findBashDefault() {
-  const controller = new AbortController();
-  defaultProbe = controller;
-  // Keep the site usable if an optional candidate is slow or unavailable.
-  const timeout = setTimeout(() => controller.abort(), 8000);
-  pageNotice("正在读取运行并定位 Bash 调用…");
-  try {
-    for (const run of runs) {
-      if (controller.signal.aborted) return;
-      if (!run.trace) continue;
-      let data;
-      try { data = await fetchJSON(run.trace, controller.signal); }
-      catch { continue; } // An unavailable trace cannot establish the default; selecting it still reports the error.
-      if (controller.signal.aborted) return;
-      const mode = data?.summary?.history_mode;
-      if (typeof mode === "string") run.history_mode = mode;
-      const hasBash = Array.isArray(data?.turns) && data.turns.some((turn) => Array.isArray(turn?.calls) && turn.calls.some((call) => call?.name === "bash"));
-      if (hasBash) defaultRunID = run.id;
-      if (run.id === defaultRunID) prefetched = { id: run.id, data };
-      if (hasBash) break;
-    }
-  } finally {
-    clearTimeout(timeout);
-    defaultProbe = null;
-  }
-}
-
 async function loadIndex() {
   indexReady = false;
   $("dataset-status").textContent = "正在读取索引…";
@@ -330,10 +300,7 @@ async function loadIndex() {
     }
     for (const id of ["search", "suite-filter", "result-filter"]) $(id).disabled = !runs.length;
     renderRunList();
-    if (runs.length) {
-      if (!new URL(location.href).searchParams.has("run") && !ids.has(data.default_run)) await findBashDefault();
-      await showRoute();
-    }
+    if (runs.length) await showRoute();
     else pageNotice("索引已加载，当前没有可查看的 Episode（runs 为空）。");
   } catch (error) {
     $("dataset-status").textContent = "索引加载失败";
@@ -359,14 +326,12 @@ function clearTrace() {
   bashTurns = [];
   $("timeline-title").closest("section").hidden = true;
   $("inspector").hidden = true;
-  renderBashCommands(null);
-  for (const id of ["turn-list", "turn-heading", "observations", "model-output", "tool-calls"]) $(id).replaceChildren();
+  for (const id of ["turn-list", "turn-heading", "observations", "model-output", "tool-calls", "turn-records"]) $(id).replaceChildren();
 }
 
 async function showRoute(force = false) {
   if (!indexReady || !runs.length) return;
   const params = new URL(location.href).searchParams;
-  if (params.has("run")) defaultProbe?.abort();
   const id = params.get("run") ?? defaultRunID;
   const run = runs.find((item) => item.id === id);
   if (activeRun === run && !force) {
@@ -396,9 +361,8 @@ async function showRoute(force = false) {
   pageNotice("正在读取所选运行的轨迹…");
   $("workspace").setAttribute("aria-busy", "true");
   try {
-    const data = !force && prefetched?.id === run.id ? prefetched.data : await fetchJSON(run.trace, controller.signal);
+    const data = await fetchJSON(run.trace, controller.signal);
     if (controller.signal.aborted) return;
-    prefetched = null;
     const entries = traceMarkers(data);
     trace = data;
     markers = entries;
@@ -517,21 +481,25 @@ function traceMarkers(data) {
   return entries;
 }
 
-function markerSubtitle(entry) {
-  if (!entry.turn) return isRecord(entry.obs) ? `step ${valueText(entry.obs.step, "?")}` : "未记录";
+function markerInfo(entry) {
+  if (!entry.turn) return { label: isRecord(entry.obs) ? `step ${valueText(entry.obs.step, "?")}` : "未记录" };
   const turn = entry.turn;
-  if (truncated(turn)) return "输出截断";
-  if (!Array.isArray(turn.calls)) return "无调用历史";
-  if (owns(simulatorTools, trace.summary?.harness) && turn.calls.length > 1) {
-    const errors = turn.calls.filter((call) => hasError(call.result?.error)).length;
-    if (errors) return `${turn.calls.length} 条调用 · ${errors} 条异常`;
-  }
-  if (turn.calls.some((call) => hasError(call.result?.error))) return "工具异常";
+  if (!Array.isArray(turn.calls)) return { label: "无调用历史" };
   const calls = turn.calls.filter((call) => call.executed !== false);
-  if (!calls.length) return "未调用工具";
-  const count = calls.every((call) => Array.isArray(call.actions))
-    ? calls.reduce((n, call) => n + call.actions.length, 0) : null;
-  return `${calls.length} 次调用${count == null ? "" : ` · ${count} 动作`}`;
+  if (!calls.length) return { label: truncated(turn) ? "输出截断 · 未调用" : "未调用工具" };
+  const sequence = calls.map((call) => valueText(call.name, "工具名未知")).join(" → ");
+  const steps = calls.map(appliedSteps);
+  const movement = steps.includes(null) ? "步数未记录" : `${steps.reduce((sum, n) => sum + n, 0)} 步`;
+  const errors = calls.filter((call) => hasError(call.result?.error)).length;
+  return { label: sequence, stats: `${movement}${errors ? ` · ${errors} 异常` : ""}${truncated(turn) ? " · 截断" : ""}` };
+}
+
+function appliedSteps(call) {
+  const applied = call.result?.status?.applied_steps;
+  if (Number.isSafeInteger(applied) && applied >= 0) return applied;
+  const delta = stepRange(call).delta;
+  if (delta !== null && delta >= 0) return delta;
+  return Array.isArray(call.actions) ? call.actions.length : null;
 }
 
 function toolImageCount(calls) {
@@ -612,26 +580,29 @@ function renderTimeline() {
   const example = $("history-example");
   example.replaceChildren();
   example.hidden = true;
-  const imageLabel = auditCamerasOnly(trace.summary?.harness) ? "工具返回图" : "代码输出图";
   for (const entry of markers) {
     const link = routeLink(null, activeRun.id, entry.key, "turn-link");
     link.dataset.key = entry.key;
-    link.append(node("strong", "", entry.label), node("span", "", markerSubtitle(entry)));
-    if (bashTurns.includes(entry)) link.append(node("span", "bash-tag", "Bash"));
     const images = (entry.turn?.calls ?? []).reduce((total, call) => total + (Array.isArray(call.result?.displays) ? call.result.displays.length : 0), 0);
-    if (images) link.append(node("span", "", `${images} 张${imageLabel}`));
+    const info = markerInfo(entry);
+    const stats = [info.stats, images ? `${images} 图` : null].filter(Boolean).join(" · ");
+    const subtitle = node("span", "marker-subtitle");
+    subtitle.append(node("span", "marker-tools", info.label));
+    if (stats) subtitle.append(node("span", "marker-stats", ` · ${stats}`));
+    link.title = [entry.label, info.label, stats].filter(Boolean).join(" · ");
+    link.append(node("strong", "", entry.label), subtitle);
     const history = imageHistory(entry.turn);
-    if (history?.older.length) link.append(node("span", "", `沿用 ${history.older.length} 张历史图`));
+    if (history?.older.length) link.title += ` · 沿用 ${history.older.length} 张历史图`;
     if (example.hidden && singleHistoricalImage(history)) {
       example.hidden = false;
-      example.append(routeLink(`查看第 ${entry.key} 轮：仅 1 张历史图，动作无新图 →`, activeRun.id, entry.key, "button subtle"));
+      example.append(routeLink(`查看第 ${entry.key} 轮：仅 1 张历史图，动作无新图 →`, activeRun.id, entry.key, ""));
     }
     list.append(link);
   }
 }
 
 function showMarker(key) {
-  const target = key == null ? (bashTurns[0] ?? markers.find((entry) => entry.turn) ?? markers[0]) : markers.find((entry) => entry.key === key);
+  const target = key == null ? (markers.find((entry) => entry.turn) ?? markers[0]) : markers.find((entry) => entry.key === key);
   const index = markers.indexOf(target);
   $("prev-turn").disabled = index <= 0;
   $("next-turn").disabled = index < 0 || index >= markers.length - 1;
@@ -649,7 +620,6 @@ function showMarker(key) {
     stopViewing();
     marker = null;
     $("inspector").hidden = true;
-    renderBashCommands(null);
     pageNotice(`本运行没有编号为「${key}」的节点。请选择时间线中的节点。`, "problem");
     return;
   }
@@ -658,33 +628,21 @@ function showMarker(key) {
   stopViewing();
   marker = target;
   $("inspector").hidden = false;
-  renderBashCommands(target.turn);
   const heading = $("turn-heading");
   const lead = node("div");
-  lead.append(node("p", "eyebrow", target.turn ? "MODEL TURN" : "OBSERVATION"), node("h2", "", target.label));
+  lead.append(node("h2", "", target.label), node("p", "muted", valueText(trace.summary?.task ?? activeRun.task, activeRun.id)));
   heading.replaceChildren(lead, shareButton(activeRun.id, target.key));
-  const history = imageHistory(target.turn);
-  if (history) heading.append(node("p", "turn-images", describeImageHistory(history)));
-  if (isRecord(target.turn?.input_context)) heading.append(modelInputFeedback(target.turn));
+  $("observation-fold").open = !target.turn;
   renderObservations(target);
-  $("model-output").hidden = $("tool-calls").hidden = !target.turn;
+  $("model-output").hidden = $("tool-calls").hidden = $("turn-records").hidden = !target.turn;
   if (target.turn) {
     renderModelOutput(target.turn);
     renderCalls(target.turn);
+    renderTurnRecords(target.turn);
   }
 }
 
-function renderBashCommands(turn) {
-  const panel = $("bash-commands");
-  panel.replaceChildren();
-  panel.hidden = !turn || !bashTurns.length;
-  if (panel.hidden) return;
-  const calls = (turn.calls ?? []).map((call, index) => ({ call, index })).filter(({ call }) => call.name === "bash");
-
-  const heading = node("div", "section-heading compact");
-  heading.append(node("h2", "", `第 ${turn.turn} 轮 · Bash 参数`), shareButton(activeRun.id, String(turn.turn)));
-  panel.append(heading);
-  if (!calls.length) panel.append(node("p", "muted", Array.isArray(turn.calls) ? "本轮没有 Bash 调用。" : "本轮没有工具调用历史记录。"));
+function appendBashLinks(area, turn) {
   const previous = bashTurns.findLast((entry) => entry.turn.turn < turn.turn);
   const next = bashTurns.find((entry) => entry.turn.turn > turn.turn);
   if (previous || next) {
@@ -692,52 +650,55 @@ function renderBashCommands(turn) {
     nav.setAttribute("aria-label", "相邻 Bash 轮次");
     if (previous) nav.append(routeLink(`← 上一次 Bash：${previous.label}`, activeRun.id, previous.key, ""));
     if (next) nav.append(routeLink(`下一次 Bash：${next.label} →`, activeRun.id, next.key, ""));
-    panel.append(nav);
+    area.append(nav);
   }
-  for (const { call, index } of calls) {
-    const args = call.args;
-    const command = args?.command;
-    const timeout = !isRecord(args) ? "参数未记录" : !owns(args, "timeout") ? "未传" : args.timeout === null ? "null" : valueText(args.timeout);
-    const group = node("div", "bash-call");
-    group.id = `bash-command-${index + 1}`;
-    const bar = node("div", "bash-meta");
-    bar.append(node("strong", "", `调用 ${index + 1} · bash`), node("span", "", `call_id: ${valueText(call.id)}`), node("span", "", `timeout（秒）: ${timeout}`));
-    group.append(bar);
-    if (typeof command !== "string") {
-      group.append(emptyNote(owns(args, "command") ? `command 不是字符串：${pretty(command)}` : "未记录 Bash command。"));
-    } else {
-      const log = labelledLog(command === "" ? "完整命令 · command（空字符串）" : "完整命令 · command", command, "source-log bash-command");
-      const pre = log.querySelector("pre");
-      pre.tabIndex = 0;
-      pre.setAttribute("aria-label", `调用 ${index + 1} 的完整 Bash 命令`);
-      let selectionField;
-      const copy = button("复制命令", async () => {
-        try {
-          await navigator.clipboard.writeText(command);
-          copy.textContent = "已复制命令";
-        } catch {
-          // Native selection in a read-only text field includes the final newline of a heredoc.
-          if (!selectionField) {
-            selectionField = node("textarea", pre.className);
-            selectionField.readOnly = true;
-            selectionField.wrap = "off";
-            selectionField.spellcheck = false;
-            selectionField.rows = Math.min(14, command.split("\n").length);
-            selectionField.setAttribute("aria-label", pre.getAttribute("aria-label"));
-            selectionField.value = command;
-            pre.replaceWith(selectionField);
-          }
-          selectionField.focus({ preventScroll: true });
-          selectionField.select();
-          copy.textContent = "已选中命令，请复制";
+}
+
+function bashParameters(call, index) {
+  const fold = disclosure("Bash 参数 · 查看完整命令");
+  fold.classList.add("bash-params");
+  const args = call.args;
+  const command = args?.command;
+  const timeout = !isRecord(args) ? "参数未记录" : !owns(args, "timeout") ? "未传" : args.timeout === null ? "null" : valueText(args.timeout);
+  const bar = node("div", "bash-meta");
+  bar.append(node("span", "", `timeout（秒）: ${timeout}`));
+  fold.append(bar);
+  if (typeof command !== "string") {
+    fold.append(emptyNote(owns(args, "command") ? `command 不是字符串：${pretty(command)}` : "未记录 Bash command。"));
+  } else {
+    const log = labelledLog(command === "" ? "完整命令 · command（空字符串）" : "完整命令 · command", command, "source-log bash-command");
+    const pre = log.querySelector("pre");
+    pre.tabIndex = 0;
+    pre.setAttribute("aria-label", `调用 ${index + 1} 的完整 Bash 命令`);
+    let selectionField;
+    const copy = button("复制命令", async () => {
+      try {
+        await navigator.clipboard.writeText(command);
+        copy.textContent = "已复制命令";
+      } catch {
+        // A native text selection preserves a heredoc's final newline.
+        if (!selectionField) {
+          selectionField = node("textarea", pre.className);
+          selectionField.readOnly = true;
+          selectionField.wrap = "off";
+          selectionField.spellcheck = false;
+          selectionField.rows = Math.min(14, command.split("\n").length);
+          selectionField.setAttribute("aria-label", pre.getAttribute("aria-label"));
+          selectionField.value = command;
+          pre.replaceWith(selectionField);
         }
-      }, "button small");
-      copy.setAttribute("aria-live", "polite");
-      bar.append(copy);
-      group.append(log);
-    }
-    panel.append(group);
+        selectionField.focus({ preventScroll: true });
+        selectionField.select();
+        copy.textContent = "已选中命令，请复制";
+      }
+    }, "button small");
+    copy.setAttribute("aria-live", "polite");
+    bar.append(copy);
+    fold.append(log);
   }
+  const extra = isRecord(args) ? Object.keys(args).filter((key) => key !== "command" && key !== "timeout") : [];
+  if (extra.length) fold.append(piArguments(call, extra));
+  return fold;
 }
 
 const poseFields = [["末端位置 eef_pos（米）", "eef_pos"], ["末端姿态 eef_quat（xyzw）", "eef_quat"], ["夹爪关节 gripper_qpos", "gripper_qpos"]];
@@ -950,15 +911,6 @@ function renderObservations(entry) {
   changeMode(false);
 }
 
-function countsByName(records, field) {
-  const counts = new Map();
-  for (const item of records) {
-    const name = valueText(item?.[field], "名称未记录");
-    counts.set(name, (counts.get(name) ?? 0) + 1);
-  }
-  return [...counts].map(([name, count]) => `${name} × ${count}`).join("、");
-}
-
 function stepRange(call) {
   const before = call.before_step ?? call.before?.step;
   const after = call.after_step ?? call.after?.step;
@@ -966,38 +918,30 @@ function stepRange(call) {
   return { before, after, delta, label: `step ${valueText(before, "?")} → ${valueText(after, "?")}` };
 }
 
-function actionDigest(turn) {
-  if (!Array.isArray(turn.calls)) return "没有工具调用历史，无法还原本轮操作。";
-  const calls = turn.calls.filter((call) => call.executed !== false);
-  if (!calls.length) return "本轮没有实际工具执行记录。";
-  const harness = trace.summary?.harness;
-  const nativePython = hasNativePython(harness);
-  const label = hasPiCodingTools(harness) ? "模型调用的工具" : nativePython ? "原生工具" : "工具";
-  const parts = [`${label}：${countsByName(calls, "name")}。`];
-  const before = stepRange(calls[0]).before;
-  const after = stepRange(calls.at(-1)).after;
-  if (before != null || after != null) parts.push(`控制步 ${valueText(before, "?")} → ${valueText(after, "?")}。`);
-  const simCalls = hasPiCodingTools(harness) ? calls.filter((call) => call.name === simulatorTools[harness]) : calls;
-  const withActions = simCalls.filter((call) => Array.isArray(call.actions));
-  const actions = withActions.flatMap((call) => call.actions);
-  if (withActions.length) {
-    parts.push(`逐步记录 ${actions.length} 个动作。`);
-    const vectors = actions.map((action) => action?.action).filter((v) => Array.isArray(v) && v.length === 7 && v.every(Number.isFinite));
-    if (vectors.length) {
-      const translations = vectors.filter((v) => v.slice(0, 3).some((n) => n !== 0)).length;
-      const rotations = vectors.filter((v) => v.slice(3, 6).some((n) => n !== 0)).length;
-      parts.push(`其中 ${translations} 步含平移指令，${rotations} 步含旋转指令。`);
-    }
+function callOutcome(call) {
+  if (call.executed === false) return "未执行";
+  const result = call.result;
+  const parts = [];
+  const path = call.args?.path;
+  if (typeof path === "string" && ["read", "write", "edit"].includes(call.name)) {
+    const returned = result?.error === null;
+    const verb = { read: "读取", write: "写入", edit: "修改" }[call.name];
+    parts.push(`${returned ? "已" : "请求"}${verb} ${path}`);
   }
-  if (withActions.length !== simCalls.length) parts.push("部分或全部调用没有逐步动作历史。");
-  const rpc = simCalls.flatMap((call) => Array.isArray(call.rpc) ? call.rpc : []);
-  if (rpc.length) {
-    const source = harness === robotHarness ? "bash 脚本内的 robot RPC" : nativePython ? "Python 内的模拟器调用" : "嵌套 RPC";
-    parts.push(`${source}：${countsByName(rpc, "method")}。`);
+  if (Array.isArray(call.rpc) && call.rpc.length) {
+    const observations = call.rpc.filter((r) => r?.method === "getobservation" && r.result != null && !hasError(r.error));
+    if (observations.length) parts.push(`读取相机观测 ${observations.length} 次${observations.every((r) => typeof r.params?.camera === "string")
+      ? `（${[...new Set(observations.map((r) => r.params.camera))].join("、")}）` : ""}`);
+    const actionCalls = call.rpc.filter((r) => r?.method === "execute_action").length;
+    if (actionCalls) parts.push(`execute_action ${actionCalls} 次`);
+    const rpcErrors = call.rpc.filter((r) => hasError(r?.error)).length;
+    if (rpcErrors) parts.push(`${rpcErrors} 次 RPC 报错`);
   }
-  const errors = calls.filter((call) => hasError(call.result?.error)).length;
-  if (errors) parts.push(`${errors} 次工具调用报告异常。`);
-  return parts.join(" ");
+  if (Array.isArray(result?.displays)) parts.push(result.displays.length ? `返回 ${result.displays.length} 张图像` : "未返回图像");
+  if (hasError(result?.error)) parts.push("工具报错");
+  if (result?.state_reset === true) parts.push("Python 会话已重置");
+  if (result?.status?.success === true) parts.push("任务谓词已满足");
+  return parts.join(" · ") || (isRecord(result) ? "有工具返回记录" : "没有工具返回记录");
 }
 
 function historyTurns(value) {
@@ -1019,6 +963,8 @@ function modelInputFeedback(turn) {
     if (Array.isArray(context.roles)) entries.push(["消息角色（发送顺序）", context.roles.join(" → ") || "（空）"]);
     const provenance = tools?.length ? "工具反馈来自此前调用的返回。" : tools ? "本轮请求未携带历史工具结果。" : "";
     pane.append(node("p", "muted", `来源：本轮发给 SGLang 的 HTTP 请求。${provenance}`), facts(entries));
+    const history = imageHistory(turn);
+    if (history) pane.append(node("p", "turn-images", describeImageHistory(history)));
 
     const text = context.latest_tool_text;
     if (typeof text === "string") {
@@ -1082,34 +1028,32 @@ function modelInputFeedback(turn) {
 
 function renderModelOutput(turn) {
   const area = $("model-output");
-  const heading = node("div", "section-heading compact");
-  heading.append(node("h3", "", "模型公开输出"));
-  if (truncated(turn)) heading.append(pill("生成被截断", "warn"));
-  area.replaceChildren(heading);
   const visible = publicText(turn.content);
   const intent = publicText(turn.intent ?? turn.action_intent);
-  if (visible) area.append(labelledLog("公开回复", visible, "prose-log"));
-  if (intent) area.append(labelledLog("公开操作意图", intent, "prose-log"));
-  const callIntents = (turn.calls ?? []).map((call) => publicText(call.intent));
-  callIntents.forEach((text, index) => {
-    if (text) area.append(labelledLog(`公开操作意图 · 调用 ${index + 1}`, text, "prose-log"));
-  });
-  if (!visible && !intent && !callIntents.some(Boolean)) area.append(node("p", "muted", "本轮未记录公开回复或操作意图。"));
-  const digest = node("div", "digest");
-  digest.append(node("strong", "field-label", "操作摘要 · 来自执行记录"), node("p", "", actionDigest(turn)));
-  area.append(digest);
+  area.hidden = !visible && !intent;
+  area.replaceChildren();
+  if (visible) area.append(node("h3", "field-label", "模型公开说明"), node("p", "public-note", visible));
+  if (intent && intent !== visible) area.append(node("h3", "field-label", "公开操作意图"), node("p", "public-note", intent));
+}
+
+function renderTurnRecords(turn) {
+  const area = $("turn-records");
+  area.replaceChildren();
+  if (isRecord(turn.input_context)) area.append(modelInputFeedback(turn));
+  const fold = disclosure("生成记录与采样参数");
   const metadata = [["结束原因", turn.finish_reason], ["生成耗时", seconds(turn.seconds)], ["输入 token", turn.usage?.prompt_tokens],
     ["输出 token", turn.usage?.completion_tokens], ["合计 token", turn.usage?.total_tokens]];
   if (owns(turn, "max_output_tokens")) {
     metadata.push(["本轮请求的输出上限", turn.max_output_tokens === null ? "未设置" : turn.max_output_tokens]);
   }
-  area.append(facts(metadata));
-  const sampling = samplingFacts(turn.sampling);
-  if (sampling.length) {
-    const fold = disclosure("本轮采样参数");
-    fold.append(facts(sampling));
-    area.append(fold);
+  fold.append(facts([...metadata, ...samplingFacts(turn.sampling)]));
+  if (Array.isArray(turn.tool_calls) && turn.tool_calls.length) {
+    const actual = new Set((turn.calls ?? []).filter((call) => call.executed !== false).map((call) => call.id));
+    fold.append(node("h5", "field-label", "模型声明的工具调用"));
+    for (const item of turn.tool_calls) fold.append(node("p", "call-id", `${valueText(item?.name)} · ${valueText(item?.id)} · ${item?.id && actual.has(item.id) ? "有调用记录" : "未匹配到实际调用"}`));
   }
+  area.append(fold);
+  appendBashLinks(area, turn);
 }
 
 function toolFeedback(call, harness) {
@@ -1120,7 +1064,7 @@ function toolFeedback(call, harness) {
   const native = auditCamerasOnly(harness);
   const source = harness === piHarness ? piToolSource(call) : native ? `工具返回 · ${valueText(call.name)}` : "代码返回 · 模型可见";
   const summary = [source, hasText ? "末尾文本" : null, count == null ? "图像未记录" : `${count} 张输出图`];
-  const fold = disclosure(summary.filter(Boolean).join(" · "), hasText || count > 0);
+  const fold = disclosure(summary.filter(Boolean).join(" · "));
   if (hasText) {
     const label = result.value === "" ? "末尾表达式 · value（空字符串）" : "末尾表达式 · value";
     fold.append(labelledLog(label, result.value, "wrapped-log"));
@@ -1150,7 +1094,7 @@ function piFeedback(call) {
   const result = call.result;
   const source = piToolSource(call);
   const displays = Array.isArray(result?.displays) ? result.displays : null;
-  const fold = disclosure(`${source} · ${displays ? `${displays.length} 张返回图` : "图像未记录"}`, true);
+  const fold = disclosure(`${source} · ${displays ? `${displays.length} 张返回图` : "图像未记录"}`);
   if (!isRecord(result)) {
     fold.append(emptyNote("没有工具执行结果记录。"));
     return fold;
@@ -1185,7 +1129,7 @@ function displayGallery(displays, source) {
 
 function outputDetails(result) {
   const error = hasError(result?.error);
-  const fold = disclosure("执行输出 · stdout / stderr / 异常", error);
+  const fold = disclosure("执行输出 · stdout / stderr / 异常");
   if (!isRecord(result)) {
     fold.append(emptyNote("没有工具执行结果记录。"));
     return fold;
@@ -1320,47 +1264,29 @@ function rpcList(call) {
   return list;
 }
 
-function toolCard(call, index, showIDInHeading) {
-  const card = disclosure(null, index === 0, "call-card");
-  const harness = trace.summary?.harness;
-  const heading = card.firstElementChild;
-  const error = hasError(call.result?.error);
-  let status = "无返回记录";
-  if (call.executed === false) status = "未执行";
-  else if (error) status = "异常";
-  else if (isRecord(call.result)) status = owns(call.result, "error") ? "正常返回" : "有返回记录";
-  heading.append(node("strong", "call-name", `${String(index + 1).padStart(2, "0")}  ${valueText(call.name, "工具名未记录")}`),
-    pill(status, error ? "bad" : status === "正常返回" ? "good" : "neutral"));
-  const body = node("div", "call-body");
-  const idText = `调用 ID  ${valueText(call.id)}`;
-  if (showIDInHeading) {
-    heading.classList.add("multi-call-heading");
-    heading.append(node("span", "call-id", idText));
-  } else body.append(node("p", "call-id", idText));
+function callParameters(call, index, harness) {
+  if (call.name === "bash") return bashParameters(call, index);
   const piBaseCall = hasPiCodingTools(harness) && (harness === robotHarness || call.name !== "python");
-  const robotBash = harness === robotHarness && call.name === "bash";
+  const fold = disclosure(piBaseCall ? `${call.name} 参数` : "工具参数与完整源码");
   if (piBaseCall) {
-    if (call.name === "bash") {
-      const jump = node("a", "bash-jump", `查看调用 ${index + 1} 的完整 Bash 参数 ↑`);
-      jump.href = `#bash-command-${index + 1}`;
-      body.append(jump);
-      const extra = Object.keys(call.args ?? {}).filter((key) => key !== "command" && key !== "timeout");
-      if (extra.length) body.append(piArguments(call, extra));
-    } else body.append(piArguments(call));
-    body.append(piFeedback(call));
-    if (!robotBash) {
-      card.append(body);
-      return card;
-    }
+    fold.append(piArguments(call));
+  } else if (hasNativePython(harness)) {
+    const source = typeof call.args?.code === "string" ? call.args.code : call.code;
+    fold.append(labelledLog("模型生成的完整 Python 源码", typeof source === "string" ? source : "源码未记录", "source-log"));
+  } else if (harness === minimalHarness) {
+    fold.append(labelledLog("模型提交的原生工具参数 · args", pretty(call.args), "wrapped-log"));
+    if (typeof call.code === "string" && call.code.length) fold.append(labelledLog("父端实际执行的 Python 源码", call.code, "source-log"));
+    else fold.append(node("p", "muted", "此调用未附父端 Python 源码。"));
+  } else {
+    fold.append(labelledLog(call.name === "run_python" ? "Python 完整源码" : "工具源码", typeof call.code === "string" ? call.code : "源码未记录", "source-log"));
   }
+  return fold;
+}
+
+function controlDetails(call, harness) {
+  const body = disclosure("控制步、位姿与 RPC");
   const range = stepRange(call);
   const n = Array.isArray(call.actions) ? call.actions.length : null;
-  const notes = node("div", "call-flags");
-  notes.append(pill(range.label, "ink"));
-  const committed = call.result?.status?.applied_steps ?? (range.delta > 0 ? range.delta : n);
-  if (error && committed > 0) notes.append(pill(`异常前已有 ${committed} 步动作生效`, "warn"));
-  if (!robotBash && call.result?.state_reset === true) notes.append(pill("Python 会话已重置", "warn"));
-  body.append(notes);
   const env = call.result?.status;
   if (isRecord(env)) {
     const fields = [["本次实际动作步数 · applied_steps", "applied_steps"], ["累计控制步 · step", "step"],
@@ -1371,57 +1297,62 @@ function toolCard(call, index, showIDInHeading) {
     body.append(emptyNote(`控制步变化 ${range.delta}，仅有 ${n} 条逐步动作记录；列表按已记录的动作展示。`));
   }
   if (Number.isInteger(call.rpc_omitted) && call.rpc_omitted > 0) body.append(emptyNote(`RPC 历史被截断，另有 ${call.rpc_omitted} 次未保留。`));
-  if (hasNativePython(harness)) {
-    const source = typeof call.args?.code === "string" ? call.args.code : call.code;
-    body.append(labelledLog("模型生成的完整 Python 源码", typeof source === "string" ? source : "源码未记录", "source-log"));
-  } else if (harness === minimalHarness) {
-    body.append(labelledLog("模型提交的原生工具参数 · args", pretty(call.args), "wrapped-log"));
-    if (typeof call.code === "string" && call.code.length) body.append(labelledLog("父端实际执行的 Python 源码", call.code, "source-log"));
-    else body.append(node("p", "muted", "此调用未附父端 Python 源码。"));
-  } else if (!piBaseCall) {
-    body.append(labelledLog(call.name === "run_python" ? "Python 完整源码" : "工具源码", typeof call.code === "string" ? call.code : "源码未记录", "source-log"));
-  }
-  if (!piBaseCall) {
-    if (owns(call.result, "value") || owns(call.result, "displays")) body.append(toolFeedback(call, harness));
-    body.append(outputDetails(call.result));
-  }
   body.append(poseComparison(call));
   body.append(lazyDisclosure(`逐步动作 · ${n == null ? "无历史记录" : `${n} 条`}`, () => actionsTable(call)));
   const rpcCount = Array.isArray(call.rpc) ? call.rpc.length : null;
   const rpcErrors = rpcCount ? call.rpc.filter((rpc) => hasError(rpc?.error)).length : 0;
-  const rpcLabel = robotBash ? "bash 脚本内的 robot RPC" : hasNativePython(harness) ? "Python 内的模拟器调用 · RPC" : "嵌套 RPC";
+  const rpcLabel = harness === robotHarness ? "bash 脚本内的 robot RPC" : hasNativePython(harness) ? "Python 内的模拟器调用 · RPC" : "嵌套 RPC";
   const rpcTitle = `${rpcLabel} · ${rpcCount == null ? "无历史记录" : `${rpcCount} 条`}${rpcErrors ? ` · ${rpcErrors} 个错误` : ""}`;
   body.append(lazyDisclosure(rpcTitle, () => rpcList(call)));
-  card.append(body);
+  return body;
+}
+
+function toolCard(call, index) {
+  const harness = trace.summary?.harness;
+  const card = node("article", "call-card");
+  const heading = node("div", "call-heading");
+  const count = appliedSteps(call);
+  const range = stepRange(call);
+  heading.append(node("h4", "call-name", `${String(index + 1).padStart(2, "0")}  ${valueText(call.name, "工具名未记录")}`),
+    pill(`控制步 ${valueText(range.before, "?")} → ${valueText(range.after, "?")} · ${count == null ? "步数未记录" : `${count} 步`}`, "ink"));
+  const result = call.result;
+  const error = hasError(result?.error);
+  if (error) heading.append(pill(count > 0 ? `报错前已有 ${count} 步生效` : "工具异常", "bad"));
+  card.append(heading, node("p", "call-outcome", callOutcome(call)));
+  const intent = publicText(call.intent);
+  if (intent) card.append(node("p", "public-note", `公开操作意图：${intent}`));
+  const stdout = typeof result?.stdout === "string" ? result.stdout.trim() : "";
+  const excerpt = error ? valueText(result.error).trimEnd().split("\n").at(-1) : stdout || result?.value;
+  if (typeof excerpt === "string" && excerpt.trim()) {
+    const preview = node("div", "output-preview");
+    const text = excerpt.trim();
+    preview.append(node("span", "field-label", error ? "错误摘录" : "输出摘录"), node("span", "", text.slice(0, 180) + (text.length > 180 ? "…" : "")));
+    card.append(preview);
+  }
+  const details = node("div", "call-details");
+  details.append(callParameters(call, index, harness));
+  const piBaseCall = hasPiCodingTools(harness) && (harness === robotHarness || call.name !== "python");
+  if (piBaseCall) details.append(piFeedback(call));
+  else {
+    if (owns(result, "value") || owns(result, "displays")) details.append(toolFeedback(call, harness));
+    details.append(outputDetails(result));
+  }
+  if (!piBaseCall || (harness === robotHarness && call.name === "bash")) details.append(controlDetails(call, harness));
+  card.append(details, node("p", "call-id", `call_id: ${valueText(call.id)}`));
   return card;
 }
 
 function renderCalls(turn) {
   const area = $("tool-calls");
-  const heading = node("div", "section-heading compact");
-  const harness = trace.summary?.harness;
-  const titles = { [robotHarness]: "Pi 原生工具调用", [piHarness]: "Pi 工具与 Python 运行时", [pythonHarness]: "唯一原生工具 · python(code)" };
-  const title = owns(titles, harness) ? titles[harness] : "原生工具调用";
-  heading.append(node("h3", "", title));
-  if (Array.isArray(turn.calls)) heading.append(node("span", "count", owns(simulatorTools, harness) ? `本轮 ${turn.calls.length} 条调用` : `${turn.calls.length} 条`));
-  area.replaceChildren(heading);
-  if (harness === robotHarness) area.append(node("p", "muted", "write / edit 记录脚本的写入与替换，bash 运行工作区命令。脚本通过 robot 模块进行的实际 getobservation / execute_action 归在该次 bash 的 RPC 下。read(path) 返回的文件图像归在其自己的 call_id 下。"));
-  else if (harness === piHarness) area.append(node("p", "muted", "工具共用本次 Episode 的工作区，同轮调用按顺序列出，各自绑定 call_id。Pi read(path) 可返回文件图像；Python 的 view_image / display 返回运行时图像，getobservation / execute_action 是 Python 内的模拟器调用。"));
-  else if (harness === pythonHarness) area.append(node("p", "muted", "同一轮可多次调用 python(code)，按提交顺序串行执行；每条结果独立绑定 call_id。getobservation / execute_action 是 Python 内的模拟器调用。view_image、display 或 plt.show() 的返图见对应调用；保存图片或打印路径不会自动发图。"));
-  if (Array.isArray(turn.tool_calls) && turn.tool_calls.length) {
-    const declared = disclosure(`模型声明的工具调用 · ${turn.tool_calls.length} 条`);
-    const actual = new Set((turn.calls ?? []).filter((call) => call.executed !== false).map((call) => call.id));
-    for (const item of turn.tool_calls) declared.append(node("p", "call-id", `${valueText(item?.name)} · ${valueText(item?.id)} · ${item?.id && actual.has(item.id) ? "有调用记录" : "未匹配到实际调用"}`));
-    area.append(declared);
-  }
+  area.replaceChildren();
+  if (truncated(turn)) area.append(pill("生成被截断", "warn"));
   if (!turn.calls?.length) {
     const text = !Array.isArray(turn.calls) ? "此轮没有工具调用历史记录。"
       : truncated(turn) ? "模型生成被截断，本轮未见实际工具调用。" : "本轮未见实际工具调用。";
     area.append(emptyNote(text));
     return;
   }
-  const showIDInHeading = owns(simulatorTools, harness) && turn.calls.length > 1;
-  for (const [index, call] of turn.calls.entries()) area.append(toolCard(call, index, showIDInHeading));
+  for (const [index, call] of turn.calls.entries()) area.append(toolCard(call, index));
 }
 
 function goRelative(delta) {
@@ -1442,6 +1373,7 @@ $("lightbox-image").addEventListener("error", () => {
   $("lightbox-error").hidden = false;
 });
 document.addEventListener("visibilitychange", () => { if (document.hidden) pauseReplay?.(); });
+$("observation-fold").addEventListener("toggle", () => { if (!$("observation-fold").open) pauseReplay?.(); });
 window.addEventListener("popstate", () => showRoute());
 $("library").open = !smallScreen.matches;
 smallScreen.addEventListener("change", (event) => { $("library").open = !event.matches; });

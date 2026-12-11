@@ -50,11 +50,9 @@
       <noscript><p class="notice panel">请启用 JavaScript 以读取静态轨迹数据。</p></noscript>
       <div id="page-notice" class="notice panel" role="status">正在读取 data/runs.json…</div>
       <div id="reader" hidden>
-        <section id="bash-commands" class="panel bash-commands" aria-label="所选轮次的 Bash 参数" hidden></section>
-        <section id="overview" class="panel overview" aria-label="运行概况"></section>
         <section class="panel timeline" aria-labelledby="timeline-title">
           <div class="section-heading">
-            <div><p class="eyebrow">TIMELINE</p><h2 id="timeline-title">逐轮时间线</h2></div>
+            <h2 id="timeline-title">逐轮时间线</h2>
             <div class="turn-controls">
               <span id="turn-count" class="muted"></span>
               <button id="prev-turn" class="icon-button" type="button" title="上一条轮次记录" aria-label="上一条轮次记录" disabled>←</button>
@@ -62,15 +60,20 @@
             </div>
           </div>
           <nav id="turn-list" class="turn-list" aria-label="轮次时间线"></nav>
-          <p id="history-example" hidden></p>
           <p id="history-note" class="inline-note" hidden></p>
         </section>
         <article id="inspector" class="panel inspector" aria-label="轨迹明细">
           <div id="turn-heading" class="inspect-heading"></div>
-          <section id="observations" class="inspect-section" aria-label="相机观测与重放"></section>
           <section id="model-output" class="inspect-section" aria-label="模型公开输出"></section>
           <section id="tool-calls" class="inspect-section" aria-label="原生工具调用"></section>
+          <section id="turn-records" class="inspect-section" aria-label="本轮请求与生成记录" hidden></section>
+          <p id="history-example" hidden></p>
+          <details id="observation-fold" class="observation-fold">
+            <summary>相机快照、机器人位姿与重放</summary>
+            <section id="observations" class="inspect-section" aria-label="相机观测与重放"></section>
+          </details>
         </article>
+        <section id="overview" class="panel overview" aria-label="运行概况"></section>
       </div>
     </main>
   </div>
