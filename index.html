@@ -6,12 +6,12 @@
   <meta name="color-scheme" content="light">
   <meta name="referrer" content="same-origin">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
-  <title>RUA · Rollout 轨迹查看器</title>
-  <link rel="stylesheet" href="./style.9eb66379574088b59fbbf73d307533e6f2d021826f3cb3fe3e0c0296a496f403.css">
-  <script src="./app.6531d3c5be457ff3c14bf0cdfb129ec54020a85518aa0751195f93158b2108c5.js" defer></script>
+  <title>RUA · Rollout 轨迹阅读器</title>
+  <link rel="stylesheet" href="./style.e8d6a912221367b9b9236cb033c720a0fa0ce8976e269d844372f423ed840f35.css">
+  <script src="./app.a963b6f134074ae69eb91ea9022ed2d0fd217ad81575147aa7e0f3d1168352f7.js" defer></script>
 </head>
 <body>
-  <a class="skip-link" href="#workspace">跳到轨迹详情</a>
+  <a class="skip-link" href="#workspace">跳到轨迹内容</a>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
@@ -19,7 +19,10 @@
           <path d="M7 28h10M11 27V16l12-6 4 7M24 19l4-2 3 2" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
           <circle cx="11" cy="16" r="3" fill="currentColor"/><circle cx="23" cy="10" r="2.5" fill="currentColor"/>
         </svg>
-        <div><p class="wordmark">ROBOT USE AGENT</p><h1>Rollout 轨迹查看器</h1></div>
+        <div>
+          <p class="wordmark">ROBOT USE AGENT</p>
+          <h1>Rollout 轨迹阅读器</h1>
+        </div>
       </div>
       <span id="dataset-status" class="dataset-status" role="status">正在读取索引…</span>
     </div>
@@ -49,37 +52,51 @@
     <main id="workspace" tabindex="-1">
       <noscript><p class="notice panel">请启用 JavaScript 以读取静态轨迹数据。</p></noscript>
       <div id="page-notice" class="notice panel" role="status">正在读取 data/runs.json…</div>
+
       <div id="reader" hidden>
-        <section class="panel timeline" aria-labelledby="timeline-title">
-          <div class="section-heading">
-            <h2 id="timeline-title">逐轮时间线</h2>
-            <div class="turn-controls">
+        <section id="overview" class="panel overview" aria-label="运行概况"></section>
+
+        <section id="view-bar" class="panel view-bar" aria-label="阅读模式与筛选">
+          <div class="view-bar-primary">
+            <div class="segmented" role="group" aria-label="视图模式">
+              <button id="mode-story" class="segment" type="button" aria-pressed="true">全流程连读</button>
+              <button id="mode-single" class="segment" type="button" aria-pressed="false">单轮精查 &amp; 重放</button>
+            </div>
+            <div id="story-controls" class="story-controls">
+              <div id="story-filters" class="chip-group" role="group" aria-label="轮次筛选"></div>
+              <label class="toggle-chip"><input id="toggle-thinking" type="checkbox" checked><span>展开思考</span></label>
+              <label class="toggle-chip"><input id="toggle-audit-cams" type="checkbox"><span>仿真对照图</span></label>
+              <label class="jump-select">
+                <span class="visually-hidden">跳转到轮次</span>
+                <select id="story-jump" aria-label="跳转到轮次"></select>
+              </label>
+            </div>
+            <div id="single-controls" class="turn-controls" hidden>
               <span id="turn-count" class="muted"></span>
-              <button id="prev-turn" class="icon-button" type="button" title="上一条轮次记录" aria-label="上一条轮次记录" disabled>←</button>
-              <button id="next-turn" class="icon-button" type="button" title="下一条轮次记录" aria-label="下一条轮次记录" disabled>→</button>
+              <button id="prev-turn" class="icon-button" type="button" title="上一轮（键盘 ←）" aria-label="上一轮" disabled>←</button>
+              <button id="next-turn" class="icon-button" type="button" title="下一轮（键盘 →）" aria-label="下一轮" disabled>→</button>
             </div>
           </div>
-          <nav id="turn-list" class="turn-list" aria-label="轮次时间线"></nav>
+          <nav id="turn-list" class="turn-list" aria-label="轮次时间线" hidden></nav>
           <p id="history-note" class="inline-note" hidden></p>
         </section>
-        <article id="inspector" class="panel inspector" aria-label="轨迹明细">
+
+        <section id="story-feed" class="story-feed" aria-label="全流程逐轮轨迹"></section>
+
+        <article id="inspector" class="panel inspector" aria-label="单轮精查" hidden>
           <div id="turn-heading" class="inspect-heading"></div>
-          <section id="model-output" class="inspect-section" aria-label="模型公开输出"></section>
-          <section id="tool-calls" class="inspect-section" aria-label="原生工具调用"></section>
-          <section id="turn-records" class="inspect-section" aria-label="本轮请求与生成记录" hidden></section>
-          <p id="history-example" hidden></p>
+          <section id="single-turn-body" class="single-turn-body"></section>
           <details id="observation-fold" class="observation-fold">
-            <summary>相机快照、机器人位姿与重放</summary>
+            <summary>仿真审计相机、机器人位姿与逐步重放</summary>
             <section id="observations" class="inspect-section" aria-label="相机观测与重放"></section>
           </details>
         </article>
-        <section id="overview" class="panel overview" aria-label="运行概况"></section>
       </div>
     </main>
   </div>
 
   <dialog id="lightbox" class="lightbox" aria-labelledby="lightbox-title">
-    <div class="lightbox-bar"><strong id="lightbox-title">相机画面</strong><button type="button" id="close-lightbox" class="button">关闭</button></div>
+    <div class="lightbox-bar"><strong id="lightbox-title">图像预览</strong><button type="button" id="close-lightbox" class="button">关闭</button></div>
     <img id="lightbox-image" alt="">
     <p id="lightbox-error" hidden>图像加载失败。</p>
   </dialog>
