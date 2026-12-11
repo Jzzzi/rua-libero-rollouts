@@ -173,6 +173,18 @@ input[type="search"]::placeholder { color: #667974; }
 .log { padding: .7rem .85rem; margin: .25rem 0 0; border: 1px solid var(--line); border-radius: 5px; font: .81rem/1.55 var(--mono); background: var(--wash); color: #283e40; max-height: 28rem; overflow: auto; tab-size: 4; }
 .log code { font: inherit; }
 .source-log { color: #e4eee8; background: #183033; border-color: #253d3e; }
+.bash-commands { padding: clamp(12px, 1.35vw, 21px); border-top: 3px solid var(--accent); }
+.bash-nav { display: flex; flex-wrap: wrap; gap: .25rem 1rem; margin: .35rem 0 .65rem; font-size: .8rem; }
+.turn-link .bash-tag { font-weight: 650; }
+.bash-call + .bash-call { margin-top: .85rem; padding-top: .75rem; border-top: 1px solid var(--line); }
+.bash-meta { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem .8rem; font: .77rem/1.45 var(--mono); color: var(--muted); }
+.bash-meta > * { min-width: 0; overflow-wrap: anywhere; }
+.bash-meta strong { color: var(--ink); }
+.bash-meta .button { margin-left: auto; }
+.bash-call .log-block { margin-top: .3rem; }
+.bash-command { white-space: pre; user-select: text; max-height: min(20rem, 40vh); }
+textarea.bash-command { display: block; width: 100%; resize: vertical; }
+.bash-jump { display: inline-block; margin-block: .3rem; font-size: .83rem; }
 .error-log { background: #fdf3ef; border-color: #ecd1c7; color: #864036; }
 .prose-log, .error-log, .wrapped-log { white-space: pre-wrap; overflow-wrap: anywhere; }
 .prose-log { color: var(--ink); background: #f5f8fa; font-family: inherit; font-size: .92rem; }

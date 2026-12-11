@@ -24,6 +24,7 @@ let trace = null;
 let traceRequest = null;
 let markers = [];
 let marker = null;
+let bashTurns = [];
 let pauseReplay = null;
 let preferModelImages = true;
 
@@ -276,26 +277,27 @@ function renderRunList() {
   }
 }
 
-// Version-1 indexes may only include the history mode inside each trace. Read just until the first retained run is found.
-async function findRetainedDefault() {
+// Older indexes omit tool names. Prefer a trace with an actual Bash call, keeping manifest order as the fallback.
+async function findBashDefault() {
   const controller = new AbortController();
   defaultProbe = controller;
   // Keep the site usable if an optional candidate is slow or unavailable.
   const timeout = setTimeout(() => controller.abort(), 8000);
-  pageNotice("正在定位保留历史的运行…");
+  pageNotice("正在读取运行并定位 Bash 调用…");
   try {
     for (const run of runs) {
       if (controller.signal.aborted) return;
-      if (run.history_mode || !run.trace) continue;
+      if (!run.trace) continue;
       let data;
       try { data = await fetchJSON(run.trace, controller.signal); }
       catch { continue; } // An unavailable trace cannot establish the default; selecting it still reports the error.
       if (controller.signal.aborted) return;
       const mode = data?.summary?.history_mode;
       if (typeof mode === "string") run.history_mode = mode;
-      if (mode === "retained") defaultRunID = run.id;
+      const hasBash = Array.isArray(data?.turns) && data.turns.some((turn) => Array.isArray(turn?.calls) && turn.calls.some((call) => call?.name === "bash"));
+      if (hasBash) defaultRunID = run.id;
       if (run.id === defaultRunID) prefetched = { id: run.id, data };
-      if (mode === "retained") break;
+      if (hasBash) break;
     }
   } finally {
     clearTimeout(timeout);
@@ -317,9 +319,7 @@ async function loadIndex() {
       ids.add(run.id);
     }
     runs = data.runs;
-    const retained = runs.find((run) => run.history_mode === "retained");
-    const featured = [retained?.id, data.default_run, "20261211T064106Z-libero_90-0-4b501k6e"].find((id) => ids.has(id));
-    defaultRunID = featured ?? runs[0]?.id;
+    defaultRunID = ids.has(data.default_run) ? data.default_run : runs[0]?.id;
     indexReady = true;
     $("dataset-status").textContent = `${runs.length} 条运行索引`;
     const suites = [...new Set(runs.map((run) => run.suite).filter((value) => typeof value === "string" && value))].sort();
@@ -331,7 +331,7 @@ async function loadIndex() {
     for (const id of ["search", "suite-filter", "result-filter"]) $(id).disabled = !runs.length;
     renderRunList();
     if (runs.length) {
-      if (!retained && !new URL(location.href).searchParams.has("run")) await findRetainedDefault();
+      if (!new URL(location.href).searchParams.has("run") && !ids.has(data.default_run)) await findBashDefault();
       await showRoute();
     }
     else pageNotice("索引已加载，当前没有可查看的 Episode（runs 为空）。");
@@ -356,8 +356,10 @@ function clearTrace() {
   trace = null;
   marker = null;
   markers = [];
+  bashTurns = [];
   $("timeline-title").closest("section").hidden = true;
   $("inspector").hidden = true;
+  renderBashCommands(null);
   for (const id of ["turn-list", "turn-heading", "observations", "model-output", "tool-calls"]) $(id).replaceChildren();
 }
 
@@ -400,6 +402,7 @@ async function showRoute(force = false) {
     const entries = traceMarkers(data);
     trace = data;
     markers = entries;
+    bashTurns = markers.filter((entry) => entry.turn?.calls?.some((call) => call.name === "bash"));
     if (typeof data.summary?.history_mode === "string" && run.history_mode !== data.summary.history_mode) {
       run.history_mode = data.summary.history_mode;
       renderRunList();
@@ -425,6 +428,10 @@ const configFields = [
   ["控制步上限", "max_steps"], ["Python 超时（秒）", "cell_timeout"], ["请求超时（秒）", "request_timeout"],
   ["图像尺寸", "image_size"], ["像素网格", "pixel_grid"], ["初始稳定步", "settle_steps"],
 ];
+const unsetLimits = {
+  max_steps: "不设上限", max_turns: "不设上限", cell_timeout: "未设置（不设超时）", request_timeout: "未设置（不设超时）",
+  max_tokens: "未设置；由服务剩余上下文决定",
+};
 const samplingFields = ["temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "parallel_tool_calls"];
 
 function samplingFacts(source) {
@@ -463,7 +470,7 @@ function renderOverview(run) {
   overview.append(heading, metrics, identity);
   const config = disclosure("模型与运行参数");
   const entries = configFields.map(([label, key]) => [key === "cell_timeout" && run.harness === robotHarness ? "工具超时（秒）" : label,
-    key === "max_tokens" && run[key] === null ? "未设置；由服务剩余上下文决定" : run[key]]);
+    run[key] === null && owns(unsetLimits, key) ? unsetLimits[key] : run[key]]);
   if (typeof run.harness === "string") entries.unshift(["Harness", run.harness]);
   if (hasPiCodingTools(run.harness) && owns(run, "temperature")) entries.push(["配置的 temperature", run.temperature === null ? "未覆盖" : run.temperature]);
   if (owns(run, "context_length")) entries.push(["上下文长度（token）", run.context_length]);
@@ -610,6 +617,7 @@ function renderTimeline() {
     const link = routeLink(null, activeRun.id, entry.key, "turn-link");
     link.dataset.key = entry.key;
     link.append(node("strong", "", entry.label), node("span", "", markerSubtitle(entry)));
+    if (bashTurns.includes(entry)) link.append(node("span", "bash-tag", "Bash"));
     const images = (entry.turn?.calls ?? []).reduce((total, call) => total + (Array.isArray(call.result?.displays) ? call.result.displays.length : 0), 0);
     if (images) link.append(node("span", "", `${images} 张${imageLabel}`));
     const history = imageHistory(entry.turn);
@@ -623,7 +631,7 @@ function renderTimeline() {
 }
 
 function showMarker(key) {
-  const target = key == null ? (markers.find((entry) => entry.turn) ?? markers[0]) : markers.find((entry) => entry.key === key);
+  const target = key == null ? (bashTurns[0] ?? markers.find((entry) => entry.turn) ?? markers[0]) : markers.find((entry) => entry.key === key);
   const index = markers.indexOf(target);
   $("prev-turn").disabled = index <= 0;
   $("next-turn").disabled = index < 0 || index >= markers.length - 1;
@@ -641,6 +649,7 @@ function showMarker(key) {
     stopViewing();
     marker = null;
     $("inspector").hidden = true;
+    renderBashCommands(null);
     pageNotice(`本运行没有编号为「${key}」的节点。请选择时间线中的节点。`, "problem");
     return;
   }
@@ -649,6 +658,7 @@ function showMarker(key) {
   stopViewing();
   marker = target;
   $("inspector").hidden = false;
+  renderBashCommands(target.turn);
   const heading = $("turn-heading");
   const lead = node("div");
   lead.append(node("p", "eyebrow", target.turn ? "MODEL TURN" : "OBSERVATION"), node("h2", "", target.label));
@@ -661,6 +671,72 @@ function showMarker(key) {
   if (target.turn) {
     renderModelOutput(target.turn);
     renderCalls(target.turn);
+  }
+}
+
+function renderBashCommands(turn) {
+  const panel = $("bash-commands");
+  panel.replaceChildren();
+  panel.hidden = !turn || !bashTurns.length;
+  if (panel.hidden) return;
+  const calls = (turn.calls ?? []).map((call, index) => ({ call, index })).filter(({ call }) => call.name === "bash");
+
+  const heading = node("div", "section-heading compact");
+  heading.append(node("h2", "", `第 ${turn.turn} 轮 · Bash 参数`), shareButton(activeRun.id, String(turn.turn)));
+  panel.append(heading);
+  if (!calls.length) panel.append(node("p", "muted", Array.isArray(turn.calls) ? "本轮没有 Bash 调用。" : "本轮没有工具调用历史记录。"));
+  const previous = bashTurns.findLast((entry) => entry.turn.turn < turn.turn);
+  const next = bashTurns.find((entry) => entry.turn.turn > turn.turn);
+  if (previous || next) {
+    const nav = node("nav", "bash-nav");
+    nav.setAttribute("aria-label", "相邻 Bash 轮次");
+    if (previous) nav.append(routeLink(`← 上一次 Bash：${previous.label}`, activeRun.id, previous.key, ""));
+    if (next) nav.append(routeLink(`下一次 Bash：${next.label} →`, activeRun.id, next.key, ""));
+    panel.append(nav);
+  }
+  for (const { call, index } of calls) {
+    const args = call.args;
+    const command = args?.command;
+    const timeout = !isRecord(args) ? "参数未记录" : !owns(args, "timeout") ? "未传" : args.timeout === null ? "null" : valueText(args.timeout);
+    const group = node("div", "bash-call");
+    group.id = `bash-command-${index + 1}`;
+    const bar = node("div", "bash-meta");
+    bar.append(node("strong", "", `调用 ${index + 1} · bash`), node("span", "", `call_id: ${valueText(call.id)}`), node("span", "", `timeout（秒）: ${timeout}`));
+    group.append(bar);
+    if (typeof command !== "string") {
+      group.append(emptyNote(owns(args, "command") ? `command 不是字符串：${pretty(command)}` : "未记录 Bash command。"));
+    } else {
+      const log = labelledLog(command === "" ? "完整命令 · command（空字符串）" : "完整命令 · command", command, "source-log bash-command");
+      const pre = log.querySelector("pre");
+      pre.tabIndex = 0;
+      pre.setAttribute("aria-label", `调用 ${index + 1} 的完整 Bash 命令`);
+      let selectionField;
+      const copy = button("复制命令", async () => {
+        try {
+          await navigator.clipboard.writeText(command);
+          copy.textContent = "已复制命令";
+        } catch {
+          // Native selection in a read-only text field includes the final newline of a heredoc.
+          if (!selectionField) {
+            selectionField = node("textarea", pre.className);
+            selectionField.readOnly = true;
+            selectionField.wrap = "off";
+            selectionField.spellcheck = false;
+            selectionField.rows = Math.min(14, command.split("\n").length);
+            selectionField.setAttribute("aria-label", pre.getAttribute("aria-label"));
+            selectionField.value = command;
+            pre.replaceWith(selectionField);
+          }
+          selectionField.focus({ preventScroll: true });
+          selectionField.select();
+          copy.textContent = "已选中命令，请复制";
+        }
+      }, "button small");
+      copy.setAttribute("aria-live", "polite");
+      bar.append(copy);
+      group.append(log);
+    }
+    panel.append(group);
   }
 }
 
@@ -1055,14 +1131,15 @@ function toolFeedback(call, harness) {
   return fold;
 }
 
-function piArguments(call) {
+function piArguments(call, keys = Object.keys(call.args ?? {})) {
   const fields = call.args;
   if (!isRecord(fields) || !Object.keys(fields).length) return labelledLog("Pi 调用参数 · args", pretty(fields));
   const pane = node("div", "pi-args");
   pane.append(node("h4", "", "Pi 调用参数"));
   const labels = { path: "工作区文件路径 · path", command: "Bash 命令 · command", content: "写入内容 · content",
     oldText: "替换前 · oldText", newText: "替换后 · newText", edits: "替换列表 · edits" };
-  for (const [key, value] of Object.entries(fields)) {
+  for (const key of keys) {
+    const value = fields[key];
     const asCode = key === "command" || key === "content" || key === "oldText" || key === "newText";
     pane.append(labelledLog(owns(labels, key) ? labels[key] : key, pretty(value), asCode ? "source-log" : "wrapped-log"));
   }
@@ -1263,7 +1340,14 @@ function toolCard(call, index, showIDInHeading) {
   const piBaseCall = hasPiCodingTools(harness) && (harness === robotHarness || call.name !== "python");
   const robotBash = harness === robotHarness && call.name === "bash";
   if (piBaseCall) {
-    body.append(piArguments(call), piFeedback(call));
+    if (call.name === "bash") {
+      const jump = node("a", "bash-jump", `查看调用 ${index + 1} 的完整 Bash 参数 ↑`);
+      jump.href = `#bash-command-${index + 1}`;
+      body.append(jump);
+      const extra = Object.keys(call.args ?? {}).filter((key) => key !== "command" && key !== "timeout");
+      if (extra.length) body.append(piArguments(call, extra));
+    } else body.append(piArguments(call));
+    body.append(piFeedback(call));
     if (!robotBash) {
       card.append(body);
       return card;
