@@ -136,8 +136,12 @@ input[type="search"]::placeholder { color: #667974; }
 .turn-link[aria-current="step"] { color: #fff; background: #245957; border-color: #245957; }
 .turn-link[aria-current="step"] span { color: #d7e9de; }
 .inspect-heading { background: var(--wash); border-radius: 11px 11px 0 0; padding-block: 12px; flex-wrap: wrap; }
+#history-example { margin-top: .4rem; }
+#history-example a { text-decoration: none; }
+.turn-images { flex: 1 0 100%; padding: .45rem .7rem; border-left: 3px solid #72a590; background: #edf6f0; color: #245343; font-size: .84rem; }
 .model-feedback { flex: 1 0 100%; margin-top: 0; }
 .input-context > .facts, .input-context > h5 { margin-top: .6rem; }
+.context-galleries > h5 { margin-top: .6rem; overflow-wrap: anywhere; }
 .context-calls { display: flex; flex-wrap: wrap; gap: .3rem; padding: 0; margin: .25rem 0; list-style: none; }
 .context-calls li { border: 1px solid var(--line); border-radius: 4px; padding: .16rem .4rem; font: .75rem/1.4 var(--mono); overflow-wrap: anywhere; }
 .inspect-section { min-width: 0; border-top: 1px solid var(--line); }
