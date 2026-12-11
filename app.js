@@ -7,6 +7,7 @@ const isRecord = (value) => value !== null && typeof value === "object" && !Arra
 const owns = (object, key) => isRecord(object) && Object.hasOwn(object, key);
 const hasError = (value) => value != null && value !== "" && value !== false;
 const cameras = [["agentview", "外部相机"], ["wrist", "腕部相机"]];
+const minimalHarness = "minimal-two-tools";
 
 let runs = [];
 let defaultRunID = null;
@@ -174,7 +175,7 @@ function outcome(run) {
 
 const stopLabels = {
   success: "任务成功", step_limit: "步数上限", turn_limit: "轮次上限", env_done: "环境终止",
-  agent_finished: "模型结束", max_turns: "轮次上限", done: "运行终止", error: "运行异常",
+  agent_finished: "模型结束", no_tool: "未调用工具", max_turns: "轮次上限", done: "运行终止", error: "运行异常",
 };
 
 function pageNotice(message = "", tone = "", retry = null) {
@@ -389,6 +390,7 @@ function renderOverview(run) {
   overview.append(heading, metrics, identity);
   const config = disclosure("模型与运行参数");
   const entries = configFields.map(([label, key]) => [label, run[key]]);
+  if (typeof run.harness === "string") entries.unshift(["Harness", run.harness]);
   entries.push(...samplingFacts(run.sampling));
   config.append(facts(entries));
   overview.append(config);
@@ -417,11 +419,12 @@ function traceMarkers(data) {
   let lastObservation = data.initial;
   let lastTurn = 0;
   for (const turn of turns) {
-    // A model turn without a tool can see the last observed views again. A gap in history cannot establish this.
+    // Only carry forward a physical snapshot across contiguous turns with no new execution.
     if (turn.turn !== lastTurn + 1) lastObservation = null;
-    const input = turn.input ?? turn.calls?.[0]?.before ?? lastObservation;
-    entries.push({ key: String(turn.turn), label: `第 ${turn.turn} 轮`, turn, obs: input });
-    lastObservation = Array.isArray(turn.calls) ? input : null;
+    const before = turn.calls?.[0]?.before ?? lastObservation;
+    const snapshot = data.summary?.harness === minimalHarness ? before : turn.input ?? before;
+    entries.push({ key: String(turn.turn), label: `第 ${turn.turn} 轮`, turn, obs: snapshot });
+    lastObservation = Array.isArray(turn.calls) ? snapshot : null;
     for (const call of turn.calls ?? []) {
       if (call.executed !== false) lastObservation = call.after ?? null;
     }
@@ -455,10 +458,13 @@ function renderTimeline() {
     : `没有逐轮历史记录。${Number.isSafeInteger(reported) ? `概况报告 ${reported} 轮。` : ""}`;
   const list = $("turn-list");
   list.replaceChildren();
+  const imageLabel = trace.summary?.harness === minimalHarness ? "工具返回图" : "代码输出图";
   for (const entry of markers) {
     const link = routeLink(null, activeRun.id, entry.key, "turn-link");
     link.dataset.key = entry.key;
     link.append(node("strong", "", entry.label), node("span", "", markerSubtitle(entry)));
+    const images = (entry.turn?.calls ?? []).reduce((total, call) => total + (Array.isArray(call.result?.displays) ? call.result.displays.length : 0), 0);
+    if (images) link.append(node("span", "", `${images} 张${imageLabel}`));
     list.append(link);
   }
 }
@@ -494,6 +500,7 @@ function showMarker(key) {
   const lead = node("div");
   lead.append(node("p", "eyebrow", target.turn ? "MODEL TURN" : "OBSERVATION"), node("h2", "", target.label));
   heading.replaceChildren(lead, shareButton(activeRun.id, target.key));
+  if (isRecord(target.turn?.input_context)) heading.append(modelInputFeedback(target.turn));
   renderObservations(target);
   $("model-output").hidden = $("tool-calls").hidden = !target.turn;
   if (target.turn) {
@@ -528,21 +535,21 @@ function zoom(url, caption) {
   else box.setAttribute("open", "");
 }
 
-function cameraView(key, label, path, step, variant) {
-  const figure = node("figure", "camera");
+function imageFigure(kind, { path, title, detail, description }) {
+  const figure = node("figure", `image-card ${kind}`);
   const caption = node("figcaption");
-  caption.append(node("strong", "", label), node("span", "", key));
+  caption.append(node("strong", "", title), node("span", "", detail));
   const url = resourceURL(path);
-  const fullLabel = `${label} · ${variant} · step ${valueText(step, "?")}`;
   if (!url) {
     figure.append(node("div", "image-missing", path ? "图像地址无效" : "图像未记录"), caption);
     return figure;
   }
-  const enlarge = button(null, () => zoom(url, fullLabel), "camera-button");
-  enlarge.setAttribute("aria-label", `放大${fullLabel}`);
+  const enlarge = button(null, () => zoom(url, description), `image-button ${kind}-button`);
+  enlarge.setAttribute("aria-label", `放大${description}`);
   const image = node("img");
-  image.alt = fullLabel;
+  image.alt = description;
   image.decoding = "async";
+  if (kind === "display") image.loading = "lazy";
   image.addEventListener("error", () => enlarge.replaceWith(node("div", "image-missing", "图像加载失败")), { once: true });
   image.src = url;
   const affordance = node("span", "zoom-hint", "⤢ 放大");
@@ -552,8 +559,8 @@ function cameraView(key, label, path, step, variant) {
   return figure;
 }
 
-function observationSources(entry) {
-  const sources = [{ name: entry.turn ? "本轮模型输入" : entry.label, obs: entry.obs }];
+function observationSources(entry, turnLabel) {
+  const sources = [{ name: entry.turn ? turnLabel : entry.label, obs: entry.obs }];
   for (const [index, call] of (entry.turn?.calls ?? []).entries()) {
     if (index > 0 || call.before !== entry.obs) sources.push({ name: `调用 ${index + 1} · 执行前`, obs: call.before });
     sources.push({ name: `调用 ${index + 1} · 执行后`, obs: call.after });
@@ -564,7 +571,8 @@ function observationSources(entry) {
 function renderObservations(entry) {
   const pane = $("observations");
   pane.replaceChildren();
-  const sources = observationSources(entry);
+  const auditOnly = trace.summary?.harness === minimalHarness;
+  const sources = observationSources(entry, auditOnly ? "本轮之前的仿真快照" : "本轮模型输入");
   const replay = trace.replay;
   const frames = Array.isArray(replay?.frames) ? replay.frames : [];
   let replaying = false;
@@ -573,7 +581,7 @@ function renderObservations(entry) {
   let timer = null;
 
   const heading = node("div", "section-heading compact");
-  heading.append(node("h3", "", "相机观测"));
+  heading.append(node("h3", "", auditOnly ? "仿真审计相机" : "相机观测"));
   const tabs = node("div", "segmented");
   const snapshots = button("观测快照", () => changeMode(false), "segment");
   const replayTab = button(`逐步重放 · ${frames.length} 帧`, () => changeMode(true), "segment");
@@ -582,6 +590,14 @@ function renderObservations(entry) {
     heading.append(tabs);
   } else heading.append(node("span", "muted", "无逐步重放记录"));
   pane.append(heading);
+  if (auditOnly) {
+    let text = "仿真审计相机 / 未自动发送给模型。";
+    if (entry.turn) {
+      const requestImages = entry.turn.input_context?.images;
+      text += Array.isArray(requestImages) ? `本轮实际请求包含 ${requestImages.length} 张图。` : "本轮实际请求的图像数未记录。";
+    }
+    pane.append(node("p", "muted", text));
+  }
   if (!frames.length && hasError(replay?.error)) pane.append(labelledLog("重放错误", valueText(replay.error), "error-log"));
 
   const toolbar = node("div", "observation-toolbar");
@@ -661,7 +677,7 @@ function renderObservations(entry) {
     const obs = replaying ? frames[frameIndex] : snapshot.obs;
     const model = obs?.model_images;
     const raw = obs?.images;
-    const hasModel = !replaying && cameras.some(([key]) => model?.[key]);
+    const hasModel = !auditOnly && !replaying && cameras.some(([key]) => model?.[key]);
     const hasRaw = cameras.some(([key]) => raw?.[key]);
     const different = hasModel && hasRaw && cameras.some(([key]) => model?.[key] !== raw?.[key]);
     const useModel = hasModel && (preferModelImages || !hasRaw || !different);
@@ -671,7 +687,8 @@ function renderObservations(entry) {
     toolbar.hidden = replaying;
     modelMode.setAttribute("aria-pressed", String(useModel));
     rawMode.setAttribute("aria-pressed", String(!useModel));
-    const variant = replaying ? "重放帧" : useModel ? modelLabel : "原图";
+    const rawLabel = auditOnly ? "仿真审计原图" : "原图";
+    const variant = replaying ? "重放帧" : useModel ? modelLabel : rawLabel;
     observationLabel.replaceChildren(pill(`step ${valueText(obs?.step, "?")}`, "ink"));
     if (replaying) {
       slider.value = String(frameIndex);
@@ -686,11 +703,13 @@ function renderObservations(entry) {
       let description = `${snapshot.name} · ${variant}`;
       if (!isRecord(obs)) description = `${snapshot.name} · 无观测记录`;
       else if (hasModel && !different && hasRaw) description = `${snapshot.name} · 模型图与原图相同`;
-      else if (!hasModel && entry.turn && Number(source.value) === 0) description = `${snapshot.name} · 原图（未单存模型版）`;
+      else if (!auditOnly && !hasModel && entry.turn && Number(source.value) === 0) description = `${snapshot.name} · 原图（未单存模型版）`;
       observationLabel.append(node("span", "muted", description));
     }
     const images = useModel ? model : raw;
-    gallery.replaceChildren(...cameras.map(([key, label]) => cameraView(key, label, images?.[key], obs?.step, variant)));
+    gallery.replaceChildren(...cameras.map(([key, label]) => imageFigure("camera", {
+      path: images?.[key], title: label, detail: key, description: `${label} · ${variant} · step ${valueText(obs?.step, "?")}`,
+    })));
     const state = obs?.state;
     poseBody.replaceChildren(isRecord(state) ? facts(poseFields.map(([label, key]) => [label, poseText(state[key])]))
       : emptyNote("此观测没有机器人位姿记录。"));
@@ -743,6 +762,56 @@ function actionDigest(turn) {
   return parts.join(" ");
 }
 
+function modelInputFeedback(turn) {
+  const fold = lazyDisclosure("本轮模型实际收到的反馈", () => {
+    const context = turn.input_context;
+    const pane = node("div", "input-context");
+    const images = Array.isArray(context.images) ? context.images : null;
+    const tools = Array.isArray(context.tool_results) ? context.tool_results : null;
+    const entries = [["请求图像总数", images?.length], ["携带的历史工具结果数", tools?.length]];
+    if (Array.isArray(context.roles)) entries.push(["消息角色（发送顺序）", context.roles.join(" → ") || "（空）"]);
+    const provenance = tools?.length ? "工具反馈来自此前调用的返回。" : tools ? "本轮请求未携带历史工具结果。" : "";
+    pane.append(node("p", "muted", `来源：本轮发给 SGLang 的 HTTP 请求。${provenance}`), facts(entries));
+
+    const text = context.latest_tool_text;
+    if (typeof text === "string") {
+      const label = text === "" ? "最近的工具反馈文本（空字符串）" : "最近的工具反馈文本";
+      pane.append(labelledLog(label, text, "wrapped-log"));
+    } else pane.append(emptyNote(text === null ? "本轮请求没有最近的工具反馈文本。" : "未记录最近的工具反馈文本。"));
+
+    if (tools?.length) {
+      const calls = node("ul", "context-calls");
+      // Link to the producing call's turn, without treating a request fingerprint as a thumbnail.
+      const earlier = markers.filter((entry) => entry.turn && entry.turn.turn < turn.turn)
+        .flatMap((entry) => (entry.turn.calls ?? []).map((call) => ({ key: entry.key, call })));
+      for (const result of tools) {
+        const count = Number.isSafeInteger(result?.image_count) && result.image_count >= 0 ? `${result.image_count} 张图` : "图像数未记录";
+        const item = node("li", "", `${valueText(result?.id, "ID 未记录")} · ${count}`);
+        if (typeof result?.id === "string" && result.image_count > 0) {
+          const origins = earlier.filter(({ call }) => call.id === result.id);
+          if (origins.length === 1 && Array.isArray(origins[0].call.result?.displays) && origins[0].call.result.displays.length) {
+            item.append(" · ", routeLink(`查看第 ${origins[0].key} 轮工具返回图`, activeRun.id, origins[0].key, ""));
+          }
+        }
+        calls.append(item);
+      }
+      pane.append(node("h5", "field-label", "请求中的历史工具调用 ID"), calls);
+    }
+    if (images?.length) {
+      const { wrap, body } = dataTable(["序号", "消息角色", "绑定的调用 ID", "SHA-256 指纹"], "请求中的图像指纹及归属");
+      for (const [index, image] of images.entries()) {
+        const binding = image?.call_id === null ? "无绑定" : valueText(image?.call_id);
+        body.insertRow().append(node("td", "", index + 1), node("td", "", valueText(image?.role)),
+          node("td", "", binding), node("td", "", valueText(image?.sha256)));
+      }
+      pane.append(node("h5", "field-label", "请求图像 · 按发送顺序，仅记录指纹"), wrap);
+    }
+    return pane;
+  });
+  fold.classList.add("model-feedback");
+  return fold;
+}
+
 function renderModelOutput(turn) {
   const area = $("model-output");
   const heading = node("div", "section-heading compact");
@@ -772,6 +841,36 @@ function renderModelOutput(turn) {
   }
 }
 
+function toolFeedback(call, minimal) {
+  const result = call.result;
+  const displays = result.displays;
+  const count = Array.isArray(displays) ? displays.length : null;
+  const hasText = typeof result.value === "string";
+  const source = minimal ? `工具返回 · ${valueText(call.name)}` : "代码返回 · 模型可见";
+  const summary = [source, hasText ? "末尾文本" : null, count == null ? "图像未记录" : `${count} 张输出图`];
+  const fold = disclosure(summary.filter(Boolean).join(" · "), hasText || count > 0);
+  if (hasText) {
+    const label = result.value === "" ? "末尾表达式 · value（空字符串）" : "末尾表达式 · value";
+    fold.append(labelledLog(label, result.value, "wrapped-log"));
+  } else {
+    fold.append(node("p", "muted", result.value === null ? "末尾表达式无文本返回。" : "未记录末尾表达式文本。"));
+  }
+  if (!count) return fold;
+
+  const gallery = node("div", "display-gallery");
+  for (const [index, display] of displays.entries()) {
+    const order = `图 ${index + 1}`;
+    const title = typeof display?.title === "string" && display.title.trim() ? `${order} · ${display.title}` : order;
+    const { width, height } = display ?? {};
+    const size = [width, height].every((n) => Number.isSafeInteger(n) && n > 0) ? `${width} × ${height} px` : "尺寸未记录";
+    gallery.append(imageFigure("display", {
+      path: display?.url, title, detail: size, description: `${minimal ? source : "Python 代码输出"} · ${title} · ${size}`,
+    }));
+  }
+  fold.append(gallery);
+  return fold;
+}
+
 function outputDetails(result) {
   const error = hasError(result?.error);
   const fold = disclosure("执行输出 · stdout / stderr / 异常", error);
@@ -790,6 +889,7 @@ function outputDetails(result) {
     fold.append(labelledLog(label, message, error && key === "error" ? "error-log" : ""));
   }
   fold.append(facts([["Python 会话重置 · state_reset", result.state_reset]]));
+  if (!owns(result, "value") && !owns(result, "displays")) fold.append(emptyNote("此记录没有末尾表达式值或代码输出图字段。"));
   return fold;
 }
 
@@ -910,6 +1010,7 @@ function rpcList(call) {
 
 function toolCard(call, index) {
   const card = disclosure(null, index === 0, "call-card");
+  const minimal = trace.summary?.harness === minimalHarness;
   const heading = card.firstElementChild;
   const error = hasError(call.result?.error);
   let status = "无返回记录";
@@ -931,7 +1032,14 @@ function toolCard(call, index) {
     body.append(emptyNote(`控制步变化 ${range.delta}，仅有 ${n} 条逐步动作记录；列表按已记录的动作展示。`));
   }
   if (Number.isInteger(call.rpc_omitted) && call.rpc_omitted > 0) body.append(emptyNote(`RPC 历史被截断，另有 ${call.rpc_omitted} 次未保留。`));
-  body.append(labelledLog(call.name === "run_python" ? "Python 完整源码" : "工具源码", typeof call.code === "string" ? call.code : "源码未记录", "source-log"));
+  if (minimal) {
+    body.append(labelledLog("模型提交的原生工具参数 · args", pretty(call.args), "wrapped-log"));
+    if (typeof call.code === "string" && call.code.length) body.append(labelledLog("父端实际执行的 Python 源码", call.code, "source-log"));
+    else body.append(node("p", "muted", "此调用未附父端 Python 源码。"));
+  } else {
+    body.append(labelledLog(call.name === "run_python" ? "Python 完整源码" : "工具源码", typeof call.code === "string" ? call.code : "源码未记录", "source-log"));
+  }
+  if (owns(call.result, "value") || owns(call.result, "displays")) body.append(toolFeedback(call, minimal));
   body.append(outputDetails(call.result), poseComparison(call));
   body.append(lazyDisclosure(`逐步动作 · ${n == null ? "无历史记录" : `${n} 条`}`, () => actionsTable(call)));
   const rpcCount = Array.isArray(call.rpc) ? call.rpc.length : null;
