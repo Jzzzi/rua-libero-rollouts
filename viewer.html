@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="same-origin">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>RUA · Rollout 轨迹查看器</title>
+  <link rel="stylesheet" href="./style.7e94da21eaec60ec5d32a64c24a45718f9038c114bd13b4494a80631ce15d3ab.css">
+  <script src="./app.49bffa8b333889eb920861fe19e3c5bd0086437efdd6b028def62ccdbe695ffa.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#workspace">跳到轨迹详情</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 36 36" aria-hidden="true" fill="none">
+          <path d="M7 28h10M11 27V16l12-6 4 7M24 19l4-2 3 2" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="11" cy="16" r="3" fill="currentColor"/><circle cx="23" cy="10" r="2.5" fill="currentColor"/>
+        </svg>
+        <div><p class="wordmark">ROBOT USE AGENT</p><h1>Rollout 轨迹查看器</h1></div>
+      </div>
+      <span id="dataset-status" class="dataset-status" role="status">正在读取索引…</span>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside>
+      <details id="library" class="library panel" open>
+        <summary class="library-header">
+          <span>运行列表</span><span id="match-count" class="count"></span>
+        </summary>
+        <div class="filters">
+          <label for="search">查找 Episode</label>
+          <input id="search" type="search" placeholder="任务、模型或运行 ID" autocomplete="off" disabled>
+          <div class="filter-row">
+            <label>任务集<select id="suite-filter" disabled><option value="">全部任务集</option></select></label>
+            <label>结果<select id="result-filter" disabled>
+              <option value="">全部结果</option><option value="yes">成功</option><option value="no">未成功</option><option value="unknown">未知</option>
+            </select></label>
+          </div>
+        </div>
+        <nav id="run-list" class="run-list" aria-label="Episode 运行列表"></nav>
+        <p id="filter-note" class="filter-note" hidden></p>
+      </details>
+    </aside>
+
+    <main id="workspace" tabindex="-1">
+      <noscript><p class="notice panel">请启用 JavaScript 以读取静态轨迹数据。</p></noscript>
+      <div id="page-notice" class="notice panel" role="status">正在读取 data/runs.json…</div>
+      <div id="reader" hidden>
+        <section class="panel timeline" aria-labelledby="timeline-title">
+          <div class="section-heading">
+            <h2 id="timeline-title">逐轮时间线</h2>
+            <div class="turn-controls">
+              <span id="turn-count" class="muted"></span>
+              <button id="prev-turn" class="icon-button" type="button" title="上一条轮次记录" aria-label="上一条轮次记录" disabled>←</button>
+              <button id="next-turn" class="icon-button" type="button" title="下一条轮次记录" aria-label="下一条轮次记录" disabled>→</button>
+            </div>
+          </div>
+          <nav id="turn-list" class="turn-list" aria-label="轮次时间线"></nav>
+          <p id="history-note" class="inline-note" hidden></p>
+        </section>
+        <article id="inspector" class="panel inspector" aria-label="轨迹明细">
+          <div id="turn-heading" class="inspect-heading"></div>
+          <section id="model-output" class="inspect-section" aria-label="模型公开输出"></section>
+          <section id="tool-calls" class="inspect-section" aria-label="原生工具调用"></section>
+          <section id="turn-records" class="inspect-section" aria-label="本轮请求与生成记录" hidden></section>
+          <p id="history-example" hidden></p>
+          <details id="observation-fold" class="observation-fold">
+            <summary>相机快照、机器人位姿与重放</summary>
+            <section id="observations" class="inspect-section" aria-label="相机观测与重放"></section>
+          </details>
+        </article>
+        <section id="overview" class="panel overview" aria-label="运行概况"></section>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="lightbox" class="lightbox" aria-labelledby="lightbox-title">
+    <div class="lightbox-bar"><strong id="lightbox-title">相机画面</strong><button type="button" id="close-lightbox" class="button">关闭</button></div>
+    <img id="lightbox-image" alt="">
+    <p id="lightbox-error" hidden>图像加载失败。</p>
+  </dialog>
+</body>
+</html>
