@@ -181,10 +181,13 @@ input[type="search"]::placeholder { color: #667974; }
 .digest p { margin: .15rem 0 0; font-size: .85rem; overflow-wrap: anywhere; }
 .call-card { border: 1px solid var(--line); border-radius: 7px; margin-top: .65rem; }
 .call-card > summary { padding: .55rem .7rem; background: var(--wash); border-radius: 6px; }
+.call-card > .multi-call-heading { flex-wrap: wrap; }
+.multi-call-heading .call-id { min-width: 0; margin: 0; }
 .call-card[open] > summary { border-radius: 6px 6px 0 0; border-bottom: 1px solid var(--line); }
 .call-name { font-size: .9rem; overflow-wrap: anywhere; }
 .call-body { padding: .55rem clamp(9px, 1.2vw, 17px); }
 .call-body .call-id { margin-top: 0; }
+.pi-args > h4 { margin-top: .6rem; font-size: .87rem; }
 .table-scroll { max-width: 100%; overflow: auto; max-height: 35rem; border: 1px solid var(--line); border-radius: 5px; margin-block: .45rem; }
 table { width: 100%; border-spacing: 0; font: .78rem/1.45 var(--mono); }
 thead th { position: sticky; top: 0; z-index: 1; background: #edf2ef; color: #314a41; text-align: left; }

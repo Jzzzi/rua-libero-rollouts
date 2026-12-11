@@ -8,6 +8,10 @@ const owns = (object, key) => isRecord(object) && Object.hasOwn(object, key);
 const hasError = (value) => value != null && value !== "" && value !== false;
 const cameras = [["agentview", "外部相机"], ["wrist", "腕部相机"]];
 const minimalHarness = "minimal-two-tools";
+const pythonHarness = "python-tool";
+const piHarness = "pi-coding-python";
+const robotHarness = "pi-coding-robot";
+const simulatorTools = { [pythonHarness]: "python", [piHarness]: "python", [robotHarness]: "bash" };
 const historyModes = { retained: "保留历史 · retained", "last-turn": "仅保留上轮 · last-turn" };
 
 let runs = [];
@@ -42,6 +46,24 @@ function seconds(value) {
 
 function historyLabel(mode) {
   return owns(historyModes, mode) ? historyModes[mode] : valueText(mode);
+}
+
+function auditCamerasOnly(harness) {
+  return harness === minimalHarness || owns(simulatorTools, harness);
+}
+
+function hasNativePython(harness) {
+  return harness === pythonHarness || harness === piHarness;
+}
+
+function hasPiCodingTools(harness) {
+  return harness === piHarness || harness === robotHarness;
+}
+
+function piToolSource(call) {
+  if (call.name === "python") return "Python 显示输出";
+  if (call.name === "read") return "Pi read · 文件读取";
+  return `Pi ${valueText(call.name, "工具")} · 工具返回`;
 }
 
 function publicText(value) {
@@ -399,7 +421,7 @@ async function showRoute(force = false) {
 }
 
 const configFields = [
-  ["推理强度", "reasoning_effort"], ["每轮 token 上限", "max_tokens"], ["轮次上限", "max_turns"],
+  ["推理强度", "reasoning_effort"], ["每轮输出 token 上限", "max_tokens"], ["轮次上限", "max_turns"],
   ["控制步上限", "max_steps"], ["Python 超时（秒）", "cell_timeout"], ["请求超时（秒）", "request_timeout"],
   ["图像尺寸", "image_size"], ["像素网格", "pixel_grid"], ["初始稳定步", "settle_steps"],
 ];
@@ -431,13 +453,19 @@ function renderOverview(run) {
   }
   const identity = node("div", "overview-identity");
   const parameters = [["模型", run.model], ["任务 ID", run.task_id], ["初态 ID", run.init_id], ["环境种子", run.seed]];
+  if (run.harness === pythonHarness) parameters.push(["唯一原生工具", "python(code)"]);
+  if (hasPiCodingTools(run.harness)) parameters.push(["Pi 原生工具", "read · bash · edit · write"]);
+  if (run.harness === piHarness) parameters.push(["额外运行时工具", "python(code)"]);
+  if (run.harness === robotHarness) parameters.push(["机器人接口", "bash 脚本内的 robot 模块"]);
   if (owns(run, "history_mode")) parameters.push(["历史模式", historyLabel(run.history_mode)]);
   if (owns(run, "model_seed")) parameters.push(["模型种子", run.model_seed === null ? "未固定" : run.model_seed]);
   identity.append(facts(parameters), shareButton(run.id, null));
   overview.append(heading, metrics, identity);
   const config = disclosure("模型与运行参数");
-  const entries = configFields.map(([label, key]) => [label, run[key]]);
+  const entries = configFields.map(([label, key]) => [key === "cell_timeout" && run.harness === robotHarness ? "工具超时（秒）" : label,
+    key === "max_tokens" && run[key] === null ? "未设置；由服务剩余上下文决定" : run[key]]);
   if (typeof run.harness === "string") entries.unshift(["Harness", run.harness]);
+  if (hasPiCodingTools(run.harness) && owns(run, "temperature")) entries.push(["配置的 temperature", run.temperature === null ? "未覆盖" : run.temperature]);
   if (owns(run, "context_length")) entries.push(["上下文长度（token）", run.context_length]);
   entries.push(...samplingFacts(run.sampling));
   config.append(facts(entries));
@@ -470,7 +498,7 @@ function traceMarkers(data) {
     // Only carry forward a physical snapshot across contiguous turns with no new execution.
     if (turn.turn !== lastTurn + 1) lastObservation = null;
     const before = turn.calls?.[0]?.before ?? lastObservation;
-    const snapshot = data.summary?.harness === minimalHarness ? before : turn.input ?? before;
+    const snapshot = auditCamerasOnly(data.summary?.harness) ? before : turn.input ?? before;
     entries.push({ key: String(turn.turn), label: `第 ${turn.turn} 轮`, turn, obs: snapshot });
     lastObservation = Array.isArray(turn.calls) ? snapshot : null;
     for (const call of turn.calls ?? []) {
@@ -487,6 +515,10 @@ function markerSubtitle(entry) {
   const turn = entry.turn;
   if (truncated(turn)) return "输出截断";
   if (!Array.isArray(turn.calls)) return "无调用历史";
+  if (owns(simulatorTools, trace.summary?.harness) && turn.calls.length > 1) {
+    const errors = turn.calls.filter((call) => hasError(call.result?.error)).length;
+    if (errors) return `${turn.calls.length} 条调用 · ${errors} 条异常`;
+  }
   if (turn.calls.some((call) => hasError(call.result?.error))) return "工具异常";
   const calls = turn.calls.filter((call) => call.executed !== false);
   if (!calls.length) return "未调用工具";
@@ -517,7 +549,15 @@ function imageHistory(turn) {
     else older.push(image);
   }
   const calls = turn.calls?.filter((call) => call.executed !== false);
-  const actions = calls?.filter((call) => call.name === "execute_action");
+  const harness = trace.summary?.harness;
+  const runtime = owns(simulatorTools, harness) ? simulatorTools[harness] : null;
+  const actions = calls?.filter((call) => {
+    if (!runtime) return call.name === "execute_action";
+    if (call.name !== runtime) return false;
+    // A runtime call may observe, act, or only print. Classify it by execution evidence, never its source text.
+    return call.result?.status?.applied_steps > 0 || (Array.isArray(call.actions) && call.actions.length > 0)
+      || (Array.isArray(call.rpc) && call.rpc.some((rpc) => rpc?.method === "execute_action"));
+  });
   return { total: images?.length, previous, older, other, unknown, calls, newImages: toolImageCount(calls),
     actionImages: actions?.length ? toolImageCount(actions) : null };
 }
@@ -565,7 +605,7 @@ function renderTimeline() {
   const example = $("history-example");
   example.replaceChildren();
   example.hidden = true;
-  const imageLabel = trace.summary?.harness === minimalHarness ? "工具返回图" : "代码输出图";
+  const imageLabel = auditCamerasOnly(trace.summary?.harness) ? "工具返回图" : "代码输出图";
   for (const entry of markers) {
     const link = routeLink(null, activeRun.id, entry.key, "turn-link");
     link.dataset.key = entry.key;
@@ -686,7 +726,7 @@ function observationSources(entry, turnLabel) {
 function renderObservations(entry) {
   const pane = $("observations");
   pane.replaceChildren();
-  const auditOnly = trace.summary?.harness === minimalHarness;
+  const auditOnly = auditCamerasOnly(trace.summary?.harness);
   const sources = observationSources(entry, auditOnly ? "本轮之前的仿真快照" : "本轮模型输入");
   const replay = trace.replay;
   const frames = Array.isArray(replay?.frames) ? replay.frames : [];
@@ -854,11 +894,15 @@ function actionDigest(turn) {
   if (!Array.isArray(turn.calls)) return "没有工具调用历史，无法还原本轮操作。";
   const calls = turn.calls.filter((call) => call.executed !== false);
   if (!calls.length) return "本轮没有实际工具执行记录。";
-  const parts = [`工具：${countsByName(calls, "name")}。`];
+  const harness = trace.summary?.harness;
+  const nativePython = hasNativePython(harness);
+  const label = hasPiCodingTools(harness) ? "模型调用的工具" : nativePython ? "原生工具" : "工具";
+  const parts = [`${label}：${countsByName(calls, "name")}。`];
   const before = stepRange(calls[0]).before;
   const after = stepRange(calls.at(-1)).after;
   if (before != null || after != null) parts.push(`控制步 ${valueText(before, "?")} → ${valueText(after, "?")}。`);
-  const withActions = calls.filter((call) => Array.isArray(call.actions));
+  const simCalls = hasPiCodingTools(harness) ? calls.filter((call) => call.name === simulatorTools[harness]) : calls;
+  const withActions = simCalls.filter((call) => Array.isArray(call.actions));
   const actions = withActions.flatMap((call) => call.actions);
   if (withActions.length) {
     parts.push(`逐步记录 ${actions.length} 个动作。`);
@@ -869,9 +913,12 @@ function actionDigest(turn) {
       parts.push(`其中 ${translations} 步含平移指令，${rotations} 步含旋转指令。`);
     }
   }
-  if (withActions.length !== calls.length) parts.push("部分或全部调用没有逐步动作历史。");
-  const rpc = calls.flatMap((call) => Array.isArray(call.rpc) ? call.rpc : []);
-  if (rpc.length) parts.push(`嵌套 RPC：${countsByName(rpc, "method")}。`);
+  if (withActions.length !== simCalls.length) parts.push("部分或全部调用没有逐步动作历史。");
+  const rpc = simCalls.flatMap((call) => Array.isArray(call.rpc) ? call.rpc : []);
+  if (rpc.length) {
+    const source = harness === robotHarness ? "bash 脚本内的 robot RPC" : nativePython ? "Python 内的模拟器调用" : "嵌套 RPC";
+    parts.push(`${source}：${countsByName(rpc, "method")}。`);
+  }
   const errors = calls.filter((call) => hasError(call.result?.error)).length;
   if (errors) parts.push(`${errors} 次工具调用报告异常。`);
   return parts.join(" ");
@@ -889,6 +936,7 @@ function modelInputFeedback(turn) {
     const images = Array.isArray(context.images) ? context.images : null;
     const tools = Array.isArray(context.tool_results) ? context.tool_results : null;
     const entries = [["请求图像总数", images?.length], ["携带的历史工具结果数", tools?.length]];
+    if (Array.isArray(context.tool_names)) entries.push(["本次请求的可用工具", context.tool_names.join("、")]);
     if (owns(context, "history_mode")) entries.push(["本次请求的历史模式", historyLabel(context.history_mode)]);
     if (owns(context, "retained_turns")) entries.push(["保留的轮次", historyTurns(context.retained_turns)]);
     if (owns(context, "dropped_turns")) entries.push(["移出的轮次", historyTurns(context.dropped_turns)]);
@@ -898,7 +946,9 @@ function modelInputFeedback(turn) {
 
     const text = context.latest_tool_text;
     if (typeof text === "string") {
-      const label = text === "" ? "最近的工具反馈文本（空字符串）" : "最近的工具反馈文本";
+      const lastID = tools?.at(-1)?.id;
+      let label = text === "" ? "最近的工具反馈文本（空字符串）" : "最近的工具反馈文本";
+      if (owns(simulatorTools, trace.summary?.harness) && typeof lastID === "string") label += ` · call_id: ${lastID}`;
       pane.append(labelledLog(label, text, "wrapped-log"));
     } else pane.append(emptyNote(text === null ? "本轮请求没有最近的工具反馈文本。" : "未记录最近的工具反馈文本。"));
 
@@ -924,7 +974,8 @@ function modelInputFeedback(turn) {
             // Show the source call's gallery only when every display from that call is accounted for.
             if (result.source_turn === origin.turn && sent?.length === result.image_count && sent.length === displays.length) {
               const age = origin.turn === turn.turn - 1 ? "上轮工具新图" : "保留的历史观察";
-              const source = `${age} · 第 ${origin.turn} 轮 ${valueText(origin.call.name)} · ${result.id}`;
+              const name = hasPiCodingTools(trace.summary?.harness) ? piToolSource(origin.call) : valueText(origin.call.name);
+              const source = `${age} · 第 ${origin.turn} 轮 ${name} · ${result.id}`;
               galleries.append(node("h5", "field-label", source), displayGallery(displays, source));
             } else if (result.source_turn === origin.turn) item.append(" · 无法逐图对应");
           }
@@ -971,9 +1022,12 @@ function renderModelOutput(turn) {
   const digest = node("div", "digest");
   digest.append(node("strong", "field-label", "操作摘要 · 来自执行记录"), node("p", "", actionDigest(turn)));
   area.append(digest);
-  const metadata = facts([["结束原因", turn.finish_reason], ["生成耗时", seconds(turn.seconds)], ["输入 token", turn.usage?.prompt_tokens],
-    ["输出 token", turn.usage?.completion_tokens], ["合计 token", turn.usage?.total_tokens]]);
-  area.append(metadata);
+  const metadata = [["结束原因", turn.finish_reason], ["生成耗时", seconds(turn.seconds)], ["输入 token", turn.usage?.prompt_tokens],
+    ["输出 token", turn.usage?.completion_tokens], ["合计 token", turn.usage?.total_tokens]];
+  if (owns(turn, "max_output_tokens")) {
+    metadata.push(["本轮请求的输出上限", turn.max_output_tokens === null ? "未设置" : turn.max_output_tokens]);
+  }
+  area.append(facts(metadata));
   const sampling = samplingFacts(turn.sampling);
   if (sampling.length) {
     const fold = disclosure("本轮采样参数");
@@ -982,12 +1036,13 @@ function renderModelOutput(turn) {
   }
 }
 
-function toolFeedback(call, minimal) {
+function toolFeedback(call, harness) {
   const result = call.result;
   const displays = result.displays;
   const count = Array.isArray(displays) ? displays.length : null;
   const hasText = typeof result.value === "string";
-  const source = minimal ? `工具返回 · ${valueText(call.name)}` : "代码返回 · 模型可见";
+  const native = auditCamerasOnly(harness);
+  const source = harness === piHarness ? piToolSource(call) : native ? `工具返回 · ${valueText(call.name)}` : "代码返回 · 模型可见";
   const summary = [source, hasText ? "末尾文本" : null, count == null ? "图像未记录" : `${count} 张输出图`];
   const fold = disclosure(summary.filter(Boolean).join(" · "), hasText || count > 0);
   if (hasText) {
@@ -996,7 +1051,44 @@ function toolFeedback(call, minimal) {
   } else {
     fold.append(node("p", "muted", result.value === null ? "末尾表达式无文本返回。" : "未记录末尾表达式文本。"));
   }
-  if (count) fold.append(displayGallery(displays, minimal ? source : "Python 代码输出"));
+  if (count) fold.append(displayGallery(displays, native ? source : "Python 代码输出"));
+  return fold;
+}
+
+function piArguments(call) {
+  const fields = call.args;
+  if (!isRecord(fields) || !Object.keys(fields).length) return labelledLog("Pi 调用参数 · args", pretty(fields));
+  const pane = node("div", "pi-args");
+  pane.append(node("h4", "", "Pi 调用参数"));
+  const labels = { path: "工作区文件路径 · path", command: "Bash 命令 · command", content: "写入内容 · content",
+    oldText: "替换前 · oldText", newText: "替换后 · newText", edits: "替换列表 · edits" };
+  for (const [key, value] of Object.entries(fields)) {
+    const asCode = key === "command" || key === "content" || key === "oldText" || key === "newText";
+    pane.append(labelledLog(owns(labels, key) ? labels[key] : key, pretty(value), asCode ? "source-log" : "wrapped-log"));
+  }
+  return pane;
+}
+
+function piFeedback(call) {
+  const result = call.result;
+  const source = piToolSource(call);
+  const displays = Array.isArray(result?.displays) ? result.displays : null;
+  const fold = disclosure(`${source} · ${displays ? `${displays.length} 张返回图` : "图像未记录"}`, true);
+  if (!isRecord(result)) {
+    fold.append(emptyNote("没有工具执行结果记录。"));
+    return fold;
+  }
+  let visibleText = false;
+  const outputLabel = call.name === "bash" ? "Bash 命令输出 · stdout" : "Pi 返回文本 · stdout";
+  for (const [key, label] of [["stdout", outputLabel], ["value", "返回值 · value"], ["stderr", "错误输出 · stderr"]]) {
+    if (typeof result[key] === "string" && result[key].length) {
+      fold.append(labelledLog(label, result[key], "wrapped-log"));
+      visibleText = true;
+    }
+  }
+  if (hasError(result.error)) fold.append(labelledLog("工具错误 · error", pretty(result.error), "error-log"));
+  else if (!visibleText) fold.append(node("p", "muted", result.stdout === "" ? "没有文本输出。" : "文本输出未记录。"));
+  if (displays?.length) fold.append(displayGallery(displays, source));
   return fold;
 }
 
@@ -1151,9 +1243,9 @@ function rpcList(call) {
   return list;
 }
 
-function toolCard(call, index) {
+function toolCard(call, index, showIDInHeading) {
   const card = disclosure(null, index === 0, "call-card");
-  const minimal = trace.summary?.harness === minimalHarness;
+  const harness = trace.summary?.harness;
   const heading = card.firstElementChild;
   const error = hasError(call.result?.error);
   let status = "无返回记录";
@@ -1163,14 +1255,27 @@ function toolCard(call, index) {
   heading.append(node("strong", "call-name", `${String(index + 1).padStart(2, "0")}  ${valueText(call.name, "工具名未记录")}`),
     pill(status, error ? "bad" : status === "正常返回" ? "good" : "neutral"));
   const body = node("div", "call-body");
-  body.append(node("p", "call-id", `调用 ID  ${valueText(call.id)}`));
+  const idText = `调用 ID  ${valueText(call.id)}`;
+  if (showIDInHeading) {
+    heading.classList.add("multi-call-heading");
+    heading.append(node("span", "call-id", idText));
+  } else body.append(node("p", "call-id", idText));
+  const piBaseCall = hasPiCodingTools(harness) && (harness === robotHarness || call.name !== "python");
+  const robotBash = harness === robotHarness && call.name === "bash";
+  if (piBaseCall) {
+    body.append(piArguments(call), piFeedback(call));
+    if (!robotBash) {
+      card.append(body);
+      return card;
+    }
+  }
   const range = stepRange(call);
   const n = Array.isArray(call.actions) ? call.actions.length : null;
   const notes = node("div", "call-flags");
   notes.append(pill(range.label, "ink"));
   const committed = call.result?.status?.applied_steps ?? (range.delta > 0 ? range.delta : n);
   if (error && committed > 0) notes.append(pill(`异常前已有 ${committed} 步动作生效`, "warn"));
-  if (call.result?.state_reset === true) notes.append(pill("Python 会话已重置", "warn"));
+  if (!robotBash && call.result?.state_reset === true) notes.append(pill("Python 会话已重置", "warn"));
   body.append(notes);
   const env = call.result?.status;
   if (isRecord(env)) {
@@ -1182,19 +1287,26 @@ function toolCard(call, index) {
     body.append(emptyNote(`控制步变化 ${range.delta}，仅有 ${n} 条逐步动作记录；列表按已记录的动作展示。`));
   }
   if (Number.isInteger(call.rpc_omitted) && call.rpc_omitted > 0) body.append(emptyNote(`RPC 历史被截断，另有 ${call.rpc_omitted} 次未保留。`));
-  if (minimal) {
+  if (hasNativePython(harness)) {
+    const source = typeof call.args?.code === "string" ? call.args.code : call.code;
+    body.append(labelledLog("模型生成的完整 Python 源码", typeof source === "string" ? source : "源码未记录", "source-log"));
+  } else if (harness === minimalHarness) {
     body.append(labelledLog("模型提交的原生工具参数 · args", pretty(call.args), "wrapped-log"));
     if (typeof call.code === "string" && call.code.length) body.append(labelledLog("父端实际执行的 Python 源码", call.code, "source-log"));
     else body.append(node("p", "muted", "此调用未附父端 Python 源码。"));
-  } else {
+  } else if (!piBaseCall) {
     body.append(labelledLog(call.name === "run_python" ? "Python 完整源码" : "工具源码", typeof call.code === "string" ? call.code : "源码未记录", "source-log"));
   }
-  if (owns(call.result, "value") || owns(call.result, "displays")) body.append(toolFeedback(call, minimal));
-  body.append(outputDetails(call.result), poseComparison(call));
+  if (!piBaseCall) {
+    if (owns(call.result, "value") || owns(call.result, "displays")) body.append(toolFeedback(call, harness));
+    body.append(outputDetails(call.result));
+  }
+  body.append(poseComparison(call));
   body.append(lazyDisclosure(`逐步动作 · ${n == null ? "无历史记录" : `${n} 条`}`, () => actionsTable(call)));
   const rpcCount = Array.isArray(call.rpc) ? call.rpc.length : null;
   const rpcErrors = rpcCount ? call.rpc.filter((rpc) => hasError(rpc?.error)).length : 0;
-  const rpcTitle = `嵌套 RPC · ${rpcCount == null ? "无历史记录" : `${rpcCount} 条`}${rpcErrors ? ` · ${rpcErrors} 个错误` : ""}`;
+  const rpcLabel = robotBash ? "bash 脚本内的 robot RPC" : hasNativePython(harness) ? "Python 内的模拟器调用 · RPC" : "嵌套 RPC";
+  const rpcTitle = `${rpcLabel} · ${rpcCount == null ? "无历史记录" : `${rpcCount} 条`}${rpcErrors ? ` · ${rpcErrors} 个错误` : ""}`;
   body.append(lazyDisclosure(rpcTitle, () => rpcList(call)));
   card.append(body);
   return card;
@@ -1203,9 +1315,15 @@ function toolCard(call, index) {
 function renderCalls(turn) {
   const area = $("tool-calls");
   const heading = node("div", "section-heading compact");
-  heading.append(node("h3", "", "原生工具调用"));
-  if (Array.isArray(turn.calls)) heading.append(node("span", "count", `${turn.calls.length} 条`));
+  const harness = trace.summary?.harness;
+  const titles = { [robotHarness]: "Pi 原生工具调用", [piHarness]: "Pi 工具与 Python 运行时", [pythonHarness]: "唯一原生工具 · python(code)" };
+  const title = owns(titles, harness) ? titles[harness] : "原生工具调用";
+  heading.append(node("h3", "", title));
+  if (Array.isArray(turn.calls)) heading.append(node("span", "count", owns(simulatorTools, harness) ? `本轮 ${turn.calls.length} 条调用` : `${turn.calls.length} 条`));
   area.replaceChildren(heading);
+  if (harness === robotHarness) area.append(node("p", "muted", "write / edit 记录脚本的写入与替换，bash 运行工作区命令。脚本通过 robot 模块进行的实际 getobservation / execute_action 归在该次 bash 的 RPC 下。read(path) 返回的文件图像归在其自己的 call_id 下。"));
+  else if (harness === piHarness) area.append(node("p", "muted", "工具共用本次 Episode 的工作区，同轮调用按顺序列出，各自绑定 call_id。Pi read(path) 可返回文件图像；Python 的 view_image / display 返回运行时图像，getobservation / execute_action 是 Python 内的模拟器调用。"));
+  else if (harness === pythonHarness) area.append(node("p", "muted", "同一轮可多次调用 python(code)，按提交顺序串行执行；每条结果独立绑定 call_id。getobservation / execute_action 是 Python 内的模拟器调用。view_image、display 或 plt.show() 的返图见对应调用；保存图片或打印路径不会自动发图。"));
   if (Array.isArray(turn.tool_calls) && turn.tool_calls.length) {
     const declared = disclosure(`模型声明的工具调用 · ${turn.tool_calls.length} 条`);
     const actual = new Set((turn.calls ?? []).filter((call) => call.executed !== false).map((call) => call.id));
@@ -1218,7 +1336,8 @@ function renderCalls(turn) {
     area.append(emptyNote(text));
     return;
   }
-  for (const [index, call] of turn.calls.entries()) area.append(toolCard(call, index));
+  const showIDInHeading = owns(simulatorTools, harness) && turn.calls.length > 1;
+  for (const [index, call] of turn.calls.entries()) area.append(toolCard(call, index, showIDInHeading));
 }
 
 function goRelative(delta) {
