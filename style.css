@@ -153,6 +153,7 @@ input[type="search"]::placeholder { color: #667974; }
 #model-output, #turn-records { padding-block: .6rem; }
 #model-output { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: .1rem .55rem; }
 #model-output .public-note { margin: 0; }
+#model-output .model-reasoning { grid-column: 1 / -1; margin-top: .2rem; }
 #tool-calls .call-card:first-child { margin-top: 0; }
 #turn-records > .fold:first-child { margin-top: 0; border-top: 0; }
 .observation-fold { border-top: 1px solid var(--line); }
