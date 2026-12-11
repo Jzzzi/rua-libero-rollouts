@@ -665,11 +665,13 @@ function renderObservations(entry) {
     const hasRaw = cameras.some(([key]) => raw?.[key]);
     const different = hasModel && hasRaw && cameras.some(([key]) => model?.[key] !== raw?.[key]);
     const useModel = hasModel && (preferModelImages || !hasRaw || !different);
+    const modelLabel = different && trace.summary?.pixel_grid === true ? "模型图（网格）" : "模型图";
+    modelMode.textContent = modelLabel;
     cameraModes.hidden = !different;
     toolbar.hidden = replaying;
     modelMode.setAttribute("aria-pressed", String(useModel));
     rawMode.setAttribute("aria-pressed", String(!useModel));
-    const variant = replaying ? "重放帧" : useModel ? "模型图" : "原图";
+    const variant = replaying ? "重放帧" : useModel ? modelLabel : "原图";
     observationLabel.replaceChildren(pill(`step ${valueText(obs?.step, "?")}`, "ink"));
     if (replaying) {
       slider.value = String(frameIndex);
@@ -896,6 +898,11 @@ function rpcList(call) {
     summary.append(node("span", "rpc-name", `#${valueText(rpc?.seq, "?")}  ${valueText(rpc?.method)}`),
       node("span", "rpc-steps", `step ${valueText(rpc?.step_before, "?")} → ${valueText(rpc?.step_after, "?")}`),
       pill(error ? "错误" : returned ? "成功" : "无返回记录", error ? "bad" : returned ? "good" : "neutral"));
+    if (rpc?.method === "execute_action" && Number.isSafeInteger(rpc.params?.repeat)
+      && Number.isSafeInteger(rpc.step_before) && Number.isSafeInteger(rpc.step_after)) {
+      const committed = rpc.step_after - rpc.step_before;
+      if (committed >= 0 && committed < rpc.params.repeat) summary.append(pill(`已走 ${committed} / 请求 ${rpc.params.repeat} 步`, "warn"));
+    }
     list.append(item);
   }
   return list;
